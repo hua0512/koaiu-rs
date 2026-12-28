@@ -138,6 +138,7 @@ fn accepts_stops(target: Dialect, count: usize) -> bool {
 pub(crate) fn adapt_controls(
     ir: &mut IrRequest,
     target: Dialect,
+    facts: &super::facts::ModelFacts,
     context: &mut super::ReturnContext,
 ) {
     let source = ir.source;
@@ -162,6 +163,19 @@ pub(crate) fn adapt_controls(
             "omitted unsupported sampling preference"
         );
     };
+    if facts.sampling_controls == Some(false) {
+        let sampling = &mut ir.sampling;
+        sampling.temperature = None;
+        sampling.top_p = None;
+        sampling.top_k = None;
+        sampling.presence_penalty = None;
+        sampling.frequency_penalty = None;
+    }
+    if target == Dialect::AnthropicMessages && ir.sampling.max_tokens.is_none() {
+        ir.sampling.max_tokens = facts
+            .max_output_tokens
+            .map(|limit| u32::try_from(limit).unwrap_or(u32::MAX));
+    }
     if matches!(
         target,
         Dialect::OpenAiChatCompletions | Dialect::OpenAiResponses

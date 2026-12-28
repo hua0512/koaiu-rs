@@ -5,15 +5,36 @@ mod request_in;
 mod request_out;
 mod response;
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
+
+use crate::tools::arguments::INCOMPLETE;
 
 pub(crate) use input_in::{
     decode_media_uri_owned, decode_responses_part, decode_thought_signature,
 };
 pub(crate) use request_in::decode_request;
 pub(crate) use request_out::encode_request;
-pub(in crate::dialects::responses) use response::encode_responses_usage;
 pub(crate) use response::{decode_response, encode_response};
+pub(in crate::dialects::responses) use response::{encode_responses_usage, web_search_item};
+/// Free-form input as an object. An unfinished input keeps its object open,
+/// so it cannot pass for a complete call.
+pub(in crate::dialects::responses) fn custom_arguments(item: &Value, input: &str) -> String {
+    let mut arguments = json!({ "input": input }).to_string();
+    if item.get("status").and_then(Value::as_str) == Some(INCOMPLETE) {
+        arguments.truncate(arguments.len() - "\"}".len());
+    }
+    arguments
+}
+
+/// Displayed text of a reasoning item.
+pub(in crate::dialects::responses) fn reasoning_text(item: &Value) -> String {
+    let summary = item.get("summary").map(summary_text).unwrap_or_default();
+    if !summary.is_empty() {
+        return summary;
+    }
+    super::visible_reasoning_parts(item.get("content")).collect()
+}
+
 pub(crate) fn summary_text(summary: &Value) -> String {
     match summary {
         Value::String(s) => s.clone(),

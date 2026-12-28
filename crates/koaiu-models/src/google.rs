@@ -1,5 +1,7 @@
 //! Google Gemini and Antigravity model catalogs, thinking contracts, and limits.
 
+use crate::{EffortFit, NativeLimits};
+
 const STANDARD_1M_LIMITS: GeminiModelLimits = GeminiModelLimits {
     input_tokens: 1_048_576,
     output_tokens: 65_536,
@@ -919,5 +921,20 @@ impl AntigravityGeminiSpec {
             _ => unreachable!("effort checked above"),
         };
         Ok((target, effective_effort))
+    }
+}
+
+pub(crate) fn limits(model: &str) -> Option<NativeLimits> {
+    let limits = model_token_limits(model)?;
+    Some(NativeLimits::new(
+        Some(limits.input_tokens),
+        Some(limits.output_tokens),
+    ))
+}
+
+pub(crate) fn effort(model: &str, label: &str) -> Option<EffortFit> {
+    match thinking_mode(bare_gemini_model_id(model))? {
+        GeminiThinkingMode::Levels(levels) => Some(EffortFit::from_levels(label, levels)),
+        GeminiThinkingMode::Budget { .. } => None,
     }
 }

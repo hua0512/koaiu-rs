@@ -248,7 +248,7 @@ impl ProjectionChunk for WireSseFrame {
     }
 
     fn project(self, translator: &mut SseChunkTranslator, _budget: &mut usize) -> ChunkOutput {
-        ChunkOutput::from_result(translator.project_wire_frame(self))
+        translator.project_frame(self)
     }
 
     fn observe_drain(self, drain: &mut TranslationDrain) {

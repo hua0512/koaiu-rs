@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 use crate::{
     Result,
+    dialects::responses::codec::reasoning_text,
     ir::{
         IrAnnotation,
         stream::{
@@ -90,11 +91,7 @@ impl ResponsesStreamIn {
                     return Ok(None);
                 }
                 let non_whitespace = !delta.trim().is_empty();
-                self.delivered_content
-                    .entry(key)
-                    .or_default()
-                    .push_str(delta);
-                self.delivered_content_bytes += delta.len();
+                self.record_content(key, delta);
                 self.slots.entry(slot).or_insert(ResponsesSlotState {
                     kind: ResponsesSlotKind::Message,
                     closed: false,
@@ -229,6 +226,21 @@ impl ResponsesStreamIn {
         Ok(())
     }
 
+    fn record_content(&mut self, key: (usize, usize, bool), text: &str) {
+        self.delivered_content_bytes += text.len();
+        self.delivered_content
+            .entry(key)
+            .or_default()
+            .push_str(text);
+        let (slot, content_index, refusal) = key;
+        if !refusal {
+            self.joined_text
+                .entry(slot)
+                .or_default()
+                .push(content_index, text);
+        }
+    }
+
     pub(super) fn on_content_delta(&mut self, data: &Value, refusal: bool) -> Vec<IrStreamEvent> {
         let slot = match self.resolve_slot(data) {
             Ok(slot) => slot,
@@ -264,11 +276,7 @@ impl ResponsesStreamIn {
         if let Err(msg) = self.check_content_budget(key, delta.len()) {
             return self.fail("invalid_response_text", msg);
         }
-        self.delivered_content
-            .entry(key)
-            .or_default()
-            .push_str(delta);
-        self.delivered_content_bytes += delta.len();
+        self.record_content(key, delta);
         self.slots.entry(slot).or_insert(ResponsesSlotState {
             kind: ResponsesSlotKind::Message,
             closed: false,
@@ -350,11 +358,7 @@ impl ResponsesStreamIn {
             return self.fail("invalid_response_text", msg);
         }
         let suffix = suffix.to_owned();
-        self.delivered_content_bytes += suffix.len();
-        self.delivered_content
-            .entry(key)
-            .or_default()
-            .push_str(&suffix);
+        self.record_content(key, &suffix);
         self.slots.entry(slot).or_insert(ResponsesSlotState {
             kind: ResponsesSlotKind::Message,
             closed: false,
@@ -383,13 +387,44 @@ impl ResponsesStreamIn {
         let Some(annotation) = data.get("annotation").filter(|v| v.is_object()) else {
             return Vec::new();
         };
+        self.annotate(slot, content_index, annotation, true)
+    }
+
+    /// Send an annotation once. The finished part, the finished item and the
+    /// end of the stream each repeat it.
+    fn annotate(
+        &mut self,
+        slot: usize,
+        content_index: usize,
+        annotation: &Value,
+        live_event: bool,
+    ) -> Vec<IrStreamEvent> {
+        let delivered = self.delivered_annotations.get(&(slot, content_index));
+        if delivered.is_some_and(|seen| seen.contains(annotation)) {
+            return Vec::new();
+        }
+        let bytes = crate::json_serialized_len(annotation).unwrap_or(usize::MAX);
+        if let Err(msg) = self
+            .ensure_slot_capacity(slot)
+            .and_then(|()| self.check_content_budget((slot, content_index, false), bytes))
+        {
+            return self.fail("invalid_response_text", msg);
+        }
+        self.delivered_content_bytes += bytes;
+        self.delivered_annotations
+            .entry((slot, content_index))
+            .or_default()
+            .push(annotation.clone());
+        let mut raw = annotation.clone();
+        // The stream joins the text parts of one message.
+        if let Some(text) = self.joined_text.get(&slot) {
+            text.place(content_index, &mut raw);
+        }
         vec![IrStreamEvent::TextAnnotation {
             slot,
             content_index,
-            annotation: IrAnnotation {
-                raw: annotation.clone(),
-            },
-            live_event: true,
+            annotation: IrAnnotation { raw },
+            live_event,
         }]
     }
 
@@ -518,6 +553,50 @@ impl ResponsesStreamIn {
         out
     }
 
+    /// Emit the part of a finished item's text that no delta delivered.
+    pub(super) fn recover_reasoning(&mut self, slot: usize, item: &Value) -> Vec<IrStreamEvent> {
+        let text = reasoning_text(item);
+        let mut delivered: Vec<_> = self
+            .delivered_reasoning
+            .iter()
+            .filter(|((owner, _), _)| *owner == slot)
+            .map(|((_, index), text)| (*index, text.as_str()))
+            .collect();
+        delivered.sort_unstable();
+        let index = delivered.last().map_or(0, |(index, _)| *index);
+        let delivered: String = delivered.into_iter().map(|(_, text)| text).collect();
+        // A summary next to streamed raw reasoning is a second description of
+        // the same thought, not a continuation.
+        let Some(rest) = text.strip_prefix(&delivered) else {
+            return Vec::new();
+        };
+        self.on_reasoning_delta(&json!({
+            "output_index": slot, "summary_index": index, "delta": rest,
+        }))
+    }
+
+    /// Close a call that the reply ended before its arguments were complete.
+    pub(super) fn on_args_cut_off(&mut self, slot: usize, arguments: &str) -> Vec<IrStreamEvent> {
+        let Some(state) = self.slots.get_mut(&slot).filter(|state| !state.closed) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let rest = arguments.strip_prefix(state.arguments_buffer.as_str());
+        if let Some(rest) = rest.filter(|rest| !rest.is_empty()) {
+            state.arguments_buffer.push_str(rest);
+            out.push(IrStreamEvent::ToolCallArgsDelta {
+                slot,
+                delta: rest.to_owned(),
+            });
+        }
+        state.closed = true;
+        out.push(IrStreamEvent::ToolCallIncomplete { slot });
+        if let Err(msg) = self.charge_arguments_bytes(rest.map_or(0, str::len)) {
+            return self.fail("malformed_tool_arguments", msg);
+        }
+        out
+    }
+
     pub(super) fn on_content_part_done(&mut self, data: &Value) -> Vec<IrStreamEvent> {
         let Ok(slot) = self.resolve_slot(data) else {
             return self.fail("invalid_response_text", "unknown response item ID");
@@ -526,7 +605,7 @@ impl ResponsesStreamIn {
             return Vec::new();
         };
         let part = data.get("part").unwrap_or(&Value::Null);
-        self.recover_part(slot, content_index, part, false)
+        self.recover_part(slot, content_index, part)
     }
 
     pub(super) fn recover_part(
@@ -534,7 +613,6 @@ impl ResponsesStreamIn {
         slot: usize,
         content_index: usize,
         part: &Value,
-        from_terminal: bool,
     ) -> Vec<IrStreamEvent> {
         let refusal = match part.get("type").and_then(Value::as_str) {
             Some("output_text") => false,
@@ -551,19 +629,12 @@ impl ResponsesStreamIn {
                 return out;
             }
         }
-        if !refusal
-            && from_terminal
-            && let Some(annotations) = part.get("annotations").and_then(Value::as_array)
-        {
+        if !refusal && let Some(annotations) = part.get("annotations").and_then(Value::as_array) {
             for annotation in annotations {
-                out.push(IrStreamEvent::TextAnnotation {
-                    slot,
-                    content_index,
-                    annotation: IrAnnotation {
-                        raw: annotation.clone(),
-                    },
-                    live_event: false,
-                });
+                out.extend(self.annotate(slot, content_index, annotation, false));
+                if self.terminal_emitted {
+                    return out;
+                }
             }
         }
         out

@@ -1,6 +1,6 @@
 //! OpenAI and Codex model catalog, identities, profiles, and capabilities.
 
-use crate::ingress::final_model_segment;
+use crate::{EffortFit, NativeLimits, ingress::final_model_segment};
 
 /// Guardian automatic subagent review model identifier on Codex surfaces.
 pub const CODEX_GUARDIAN_REVIEW_MODEL: &str = "codex-auto-review";
@@ -141,79 +141,53 @@ const GPT6_CATALOG: &[Gpt6Profile] = &[
     },
 ];
 
-#[derive(Clone, Copy)]
-struct GptImageEntry {
-    id: &'static str,
-    is_26: bool,
-    codex_direct: bool,
-    verified_count_contract: bool,
+/// Facts for one exact OpenAI Images model. A `false` field means that the
+/// contract is known not to hold. An unlisted model has no profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GptImageProfile {
+    pub canonical_model: &'static str,
+    /// Model release as (major, minor), independent of snapshot dates.
+    pub release: (u8, u8),
+    /// Codex serves the model from a verified direct endpoint.
+    pub codex_direct: bool,
+    /// The number of images in a reply follows a verified native contract.
+    pub verified_count_contract: bool,
 }
 
-const GPT_IMAGE_CATALOG: &[GptImageEntry] = &[
-    GptImageEntry {
-        id: "gpt-image-2.6-flare",
-        is_26: true,
-        codex_direct: true,
-        verified_count_contract: true,
-    },
-    GptImageEntry {
-        id: "gpt-image-2.6-sunburst",
-        is_26: true,
-        codex_direct: true,
-        verified_count_contract: true,
-    },
-    GptImageEntry {
-        id: "gpt-image-2.5-flare",
-        is_26: false,
-        codex_direct: true,
-        verified_count_contract: false,
-    },
-    GptImageEntry {
-        id: "gpt-image-2.5-sunburst",
-        is_26: false,
-        codex_direct: true,
-        verified_count_contract: false,
-    },
-    GptImageEntry {
-        id: "gpt-image-2.5-flare-2026-09-08",
-        is_26: false,
-        codex_direct: true,
-        verified_count_contract: false,
-    },
-    GptImageEntry {
-        id: "gpt-image-2.5-sunburst-2026-09-08",
-        is_26: false,
-        codex_direct: true,
-        verified_count_contract: false,
-    },
-    GptImageEntry {
-        id: "gpt-image-2",
-        is_26: false,
-        codex_direct: true,
-        verified_count_contract: true,
-    },
-    GptImageEntry {
-        id: "gpt-image-1.5",
-        is_26: false,
-        codex_direct: true,
-        verified_count_contract: true,
-    },
-    GptImageEntry {
-        id: "gpt-image-1",
-        is_26: false,
-        codex_direct: false,
-        verified_count_contract: true,
-    },
-    GptImageEntry {
-        id: "gpt-image-1-mini",
-        is_26: false,
-        codex_direct: false,
-        verified_count_contract: true,
-    },
+const fn image(
+    canonical_model: &'static str,
+    release: (u8, u8),
+    codex_direct: bool,
+    verified_count_contract: bool,
+) -> GptImageProfile {
+    GptImageProfile {
+        canonical_model,
+        release,
+        codex_direct,
+        verified_count_contract,
+    }
+}
+
+const GPT_IMAGE_CATALOG: &[GptImageProfile] = &[
+    image("gpt-image-2.6-flare", (2, 6), true, true),
+    image("gpt-image-2.6-sunburst", (2, 6), true, true),
+    image("gpt-image-2.5-flare", (2, 5), true, false),
+    image("gpt-image-2.5-sunburst", (2, 5), true, false),
+    image("gpt-image-2.5-flare-2026-09-08", (2, 5), true, false),
+    image("gpt-image-2.5-sunburst-2026-09-08", (2, 5), true, false),
+    image("gpt-image-2", (2, 0), true, true),
+    image("gpt-image-1.5", (1, 5), true, true),
+    image("gpt-image-1", (1, 0), false, true),
+    image("gpt-image-1-mini", (1, 0), false, true),
 ];
 
-fn find_image_entry(model: &str) -> Option<&'static GptImageEntry> {
-    GPT_IMAGE_CATALOG.iter().find(|entry| entry.id == model)
+/// Profile of an OpenAI Images model. Only exact identifiers match.
+#[must_use]
+pub fn image_profile(model: &str) -> Option<GptImageProfile> {
+    GPT_IMAGE_CATALOG
+        .iter()
+        .copied()
+        .find(|entry| entry.canonical_model == model)
 }
 
 /// Whether `model` is retired for ChatGPT Codex subscriptions.
@@ -229,12 +203,6 @@ pub fn is_retired_codex_model(model: &str) -> bool {
 #[must_use]
 pub(crate) fn canonical_gpt6(model: &str) -> Option<&'static str> {
     gpt6_profile(model).map(|profile| profile.canonical_model)
-}
-
-/// Whether `model` accepts native audio input parts on Responses/Codex text turns.
-#[must_use]
-pub fn supports_audio_input(model: &str) -> bool {
-    gpt6_profile(model).is_some_and(|p| p.supports_audio_input)
 }
 
 #[must_use]
@@ -351,28 +319,6 @@ fn is_iso_date_suffix(value: &str) -> bool {
     )
 }
 
-#[must_use]
-pub fn is_gpt_image_26(model: &str) -> bool {
-    find_image_entry(model).is_some_and(|entry| entry.is_26)
-}
-
-#[must_use]
-pub fn is_gpt_image(model: &str) -> bool {
-    find_image_entry(model).is_some()
-}
-
-/// Exact Codex Images models with a verified direct endpoint contract.
-#[must_use]
-pub fn is_codex_image(model: &str) -> bool {
-    find_image_entry(model).is_some_and(|entry| entry.codex_direct)
-}
-
-/// Exact OpenAI Images API identifiers with a verified native image-count contract.
-#[must_use]
-pub fn has_verified_image_count_contract(model: &str) -> bool {
-    find_image_entry(model).is_some_and(|entry| entry.verified_count_contract)
-}
-
 /// Input token ceiling enforced by the official OpenAI Embeddings endpoint.
 #[must_use]
 pub fn embedding_input_bound(model: &str, input_count: u64) -> Option<u64> {
@@ -401,7 +347,7 @@ pub fn is_decision_model(model: &str) -> bool {
 ///
 /// Unknown model IDs and snapshots return `None`.
 #[must_use]
-pub fn context_window(model: &str) -> Option<u64> {
+fn context_window(model: &str) -> Option<u64> {
     let model = model.trim();
     if let Some(profile) = gpt6_profile(model) {
         return Some(profile.max_input_tokens.unwrap_or(profile.context_window));
@@ -440,4 +386,14 @@ pub fn context_window(model: &str) -> Option<u64> {
         return Some(*bound);
     }
     matches!(model, "gpt-4o-2024-08-06" | "gpt-4o-2024-05-13").then_some(128_000)
+}
+
+pub(crate) fn limits(model: &str) -> Option<NativeLimits> {
+    let output = gpt6_profile(model).map(|profile| profile.max_output_tokens);
+    Some(NativeLimits::new(Some(context_window(model)?), output))
+}
+
+pub(crate) fn effort(model: &str, label: &str) -> Option<EffortFit> {
+    let profile = gpt6_profile(model)?;
+    Some(EffortFit::from_levels(label, profile.effort_levels))
 }

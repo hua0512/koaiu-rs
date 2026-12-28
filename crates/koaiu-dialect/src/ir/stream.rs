@@ -11,7 +11,10 @@ use crate::{
         gemini::stream::{GeminiStreamIn, GeminiStreamOut},
         responses::stream::{ResponsesStreamIn, ResponsesStreamOut},
     },
-    ir::{IrAnnotation, IrCallSignature, IrReasoningReplay, IrStopReason, IrUsage, IrWebSearchHit},
+    ir::{
+        IrAnnotation, IrCallSignature, IrReasoningReplay, IrStopReason, IrUsage, IrWebSearchHit,
+        reply::ReplyFold,
+    },
     sse::{SseEvent, serialize_sse_into},
 };
 
@@ -115,6 +118,7 @@ pub(crate) enum IrStreamEvent {
         id: Option<String>,
         query: Option<String>,
         hits: Vec<IrWebSearchHit>,
+        failed: bool,
         rendered_text: Option<String>,
     },
     Ping,
@@ -316,21 +320,28 @@ pub(crate) enum OutboundStream {
     Anthropic(AnthropicStreamOut),
     Chat(ChatStreamOut),
     Gemini(GeminiStreamOut),
+    /// Collects a whole reply and writes nothing.
+    Reply(ReplyFold),
 }
 
 impl OutboundStream {
     pub(crate) fn push_into(&mut self, event: IrStreamEvent, out: &mut Vec<u8>) -> Result<()> {
         match self {
             Self::Responses(stream) => stream.push_into(event, out),
-            Self::Anthropic(stream) => {
-                stream.push_into(event, out);
-                Ok(())
-            }
+            Self::Anthropic(stream) => stream.push_into(event, out),
             Self::Chat(stream) => stream.push_into(event, out),
-            Self::Gemini(stream) => {
-                stream.push_into(event, out);
-                Ok(())
-            }
+            Self::Gemini(stream) => stream.push_into(event, out),
+            Self::Reply(fold) => fold.push(event),
+        }
+    }
+
+    /// The local stop sequence that ended the visible text. Only a Messages
+    /// reply can name it.
+    pub(crate) fn set_stop_sequence(&mut self, stop: String) {
+        match self {
+            Self::Anthropic(stream) => stream.matched_stop = Some(stop),
+            Self::Reply(fold) => fold.set_stop_sequence(stop),
+            Self::Responses(_) | Self::Chat(_) | Self::Gemini(_) => {}
         }
     }
 }

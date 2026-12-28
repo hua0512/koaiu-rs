@@ -2,7 +2,6 @@ mod sample;
 
 use bytes::Bytes;
 use koaiu_dialect::DialectError;
-use koaiu_models::capability_facts;
 use koaiu_protocol::{InputTokens, TokenUsage};
 use sample::{Forecast, PAIR, STATIONS};
 use serde_json::Value;
@@ -97,24 +96,6 @@ fn overlapping_cache_counts_cannot_inflate_the_total() {
     assert_eq!(input, InputTokens::from_buckets(0, 5, 2).unwrap());
     assert_eq!(TokenUsage::new(input, 3).unwrap().total(), 10);
     assert!(TokenUsage::new(input, u64::MAX).is_none());
-}
-
-#[test]
-fn normalized_model_lookup_and_missing_entries() {
-    let known = capability_facts("anthropic", "claude-sonnet-4-5").unwrap();
-    let normalized = capability_facts("Anthropic", " CLAUDE-SONNET-4-5 ").unwrap();
-    assert_eq!(known.tools(), Some(true));
-    assert_eq!(normalized.tools(), known.tools());
-    for (provider, alias, model) in [
-        ("moonshotai", "moonshot", "Kimi-K3"),
-        ("x-ai", "xai", "grok-4-3"),
-        ("zai", "zhipu", "GLM-5.3"),
-    ] {
-        let facts = capability_facts(provider, model).unwrap();
-        assert_eq!(Some(facts), capability_facts(alias, model));
-        assert_ne!(Some(facts), capability_facts("weather", model));
-    }
-    assert!(capability_facts("weather", "demo-anemometer").is_none());
 }
 
 #[cfg(feature = "async-stream")]

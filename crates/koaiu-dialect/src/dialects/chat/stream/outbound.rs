@@ -9,6 +9,7 @@ use crate::{
     dialects::chat::codec::{chat_wire_annotation, encode_chat_usage},
     ir::{
         IrCallSignature, IrReasoningReplay, IrStopReason, IrUsage,
+        joined_text::JoinedText,
         stream::{IrStreamEvent, OutboundSseFrame},
     },
     sse::{SseEvent, serialize_sse_payload_into},
@@ -29,6 +30,8 @@ pub(crate) struct ChatStreamOut {
     text_limit: usize,
     role_sent: bool,
     terminal_sent: bool,
+    /// `content` of the message, by the slot that each piece came from.
+    content: JoinedText<usize>,
     next_tool_index: u64,
     tools: HashMap<usize, (u64, String)>,
     delivered_opaque: HashMap<usize, Value>,
@@ -116,6 +119,7 @@ impl ChatStreamOut {
             text_limit,
             role_sent: false,
             terminal_sent: false,
+            content: JoinedText::default(),
             next_tool_index: 0,
             tools: HashMap::new(),
             delivered_opaque: HashMap::new(),
@@ -139,10 +143,15 @@ impl ChatStreamOut {
             return Ok(());
         }
         match event {
-            IrStreamEvent::TextDelta { text, logprobs, .. } => {
+            IrStreamEvent::TextDelta {
+                slot,
+                text,
+                logprobs,
+            } => {
                 if text.is_empty() {
                     return Ok(());
                 }
+                self.content.push(slot, &text);
                 for frame in self.ensure_role() {
                     frame.write_to(out);
                 }
@@ -280,11 +289,16 @@ impl ChatStreamOut {
             | IrStreamEvent::ToolCallArgsDelta { .. } => {
                 unreachable!("hot deltas are written directly in push_into")
             }
-            IrStreamEvent::TextAnnotation { annotation, .. } => {
+            IrStreamEvent::TextAnnotation {
+                slot,
+                mut annotation,
+                ..
+            } => {
                 if annotation.raw.get("type").and_then(Value::as_str) != Some("url_citation") {
                     return Ok(Vec::new());
                 }
                 let mut out = self.ensure_role();
+                self.content.place(slot, &mut annotation.raw);
                 let wire = chat_wire_annotation(&annotation.raw);
                 out.push(self.chunk(json!({ "annotations": [wire] }), None));
                 Ok(out)
@@ -390,14 +404,9 @@ impl ChatStreamOut {
                     None,
                 )])
             }
-            IrStreamEvent::WebSearch { rendered_text, .. } => {
-                let Some(text) = rendered_text.filter(|s| !s.is_empty()) else {
-                    return Ok(Vec::new());
-                };
-                let mut out = self.ensure_role();
-                out.push(self.chunk(json!({ "content": text }), None));
-                Ok(out)
-            }
+            // A Chat reply has no place for a search. Text in `content` that
+            // the model did not write could break its format.
+            IrStreamEvent::WebSearch { .. } => Ok(Vec::new()),
             IrStreamEvent::Usage(usage) => {
                 self.usage = Some(usage);
                 Ok(Vec::new())

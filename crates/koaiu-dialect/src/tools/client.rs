@@ -4,7 +4,7 @@ use serde_json::Value;
 
 /// Reads a grammar that can accompany a free-form client tool as instructions.
 #[must_use]
-pub fn custom_grammar(tool: &Value) -> Option<(&str, &str)> {
+pub(crate) fn custom_grammar(tool: &Value) -> Option<(&str, &str)> {
     let format = tool.get("format")?.as_object()?;
     if format.get("type")?.as_str()? != "grammar"
         || format
@@ -20,7 +20,7 @@ pub fn custom_grammar(tool: &Value) -> Option<(&str, &str)> {
 
 /// Reads a tool definition announced directly or inside a tool-addition event.
 #[must_use]
-pub fn anthropic_definition(block: &Value) -> Option<&Value> {
+pub(crate) fn anthropic_definition(block: &Value) -> Option<&Value> {
     let definition = match block.get("type").and_then(Value::as_str)? {
         "tool_addition" => block
             .get("tool")
@@ -33,7 +33,7 @@ pub fn anthropic_definition(block: &Value) -> Option<&Value> {
 }
 
 /// Visits declarations carried by Messages history, including successful tool results.
-pub fn anthropic_definitions(body: &Value) -> impl Iterator<Item = &Value> {
+pub(crate) fn anthropic_definitions(body: &Value) -> impl Iterator<Item = &Value> {
     body.get("messages")
         .and_then(Value::as_array)
         .into_iter()
@@ -55,7 +55,7 @@ pub fn anthropic_definitions(body: &Value) -> impl Iterator<Item = &Value> {
 
 /// Whether invoking a tool requires a provider-owned execution environment.
 #[must_use]
-pub fn has_server_callers(tool: &Value) -> bool {
+pub(crate) fn has_server_callers(tool: &Value) -> bool {
     tool.get("allowed_callers")
         .filter(|value| !value.is_null())
         .is_some_and(|callers| {

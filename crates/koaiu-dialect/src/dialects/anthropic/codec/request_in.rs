@@ -20,6 +20,7 @@ pub(crate) fn decode_request(body: crate::translate::RequestInput<'_>) -> Result
     let mut req: anthropic::Request = body
         .decode()
         .map_err(|_| DialectError::InvalidJson("anthropic request"))?;
+    let requested = crate::ir::controls::RequestedControls::from_anthropic(&req);
 
     let mut extra_controls = IrExtraControls {
         conversation: false,
@@ -133,6 +134,7 @@ pub(crate) fn decode_request(body: crate::translate::RequestInput<'_>) -> Result
         stream: req.stream,
         extra_controls,
         web_search,
+        requested,
     })
 }
 

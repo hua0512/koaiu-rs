@@ -3,7 +3,9 @@ use serde_json::{Map, Value};
 
 /// A Chat Completions request body.
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
-pub struct Request {
+pub(crate) struct Request {
+    /// Empty when the client omits it. Conversion then needs an override.
+    #[serde(default)]
     pub model: String,
     #[serde(default)]
     pub messages: Vec<Message>,
@@ -44,7 +46,7 @@ pub struct Request {
 /// A Chat Completions message. Known fields are typed; provider/client
 /// extensions remain in `extra`.
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
-pub struct Message {
+pub(crate) struct Message {
     pub role: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<ChatContent>,
@@ -63,14 +65,14 @@ pub struct Message {
 /// Chat message content is either a plain string or a multimodal array.
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(untagged)]
-pub enum ChatContent {
+pub(crate) enum ChatContent {
     Text(String),
     Parts(Vec<Value>),
 }
 
 impl ChatContent {
     #[must_use]
-    pub fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         match self {
             Self::Text(text) => text.clone(),
             Self::Parts(parts) => parts

@@ -16,7 +16,10 @@ use crate::{
             ResponsesTerminalKind, classify_responses_terminal, is_statusless_request_error,
         },
     },
-    ir::{IrReasoningReplay, IrUsage, TOOL_SEARCH_PROXY_NAME, stream::IrStreamEvent},
+    ir::{
+        IrReasoningReplay, IrUsage, TOOL_SEARCH_PROXY_NAME, joined_text::JoinedText,
+        stream::IrStreamEvent,
+    },
     sse::SseEvent,
     translate::MAX_SSE_EVENT_BYTES,
 };
@@ -62,6 +65,10 @@ pub(crate) struct ResponsesStreamIn {
     retained_arguments_bytes: usize,
     delivered_content: HashMap<(usize, usize, bool), String>,
     delivered_content_bytes: usize,
+    /// The text of each message, by content part.
+    joined_text: HashMap<usize, JoinedText<usize>>,
+    /// Annotations sent for each text part, as the provider wrote them.
+    delivered_annotations: HashMap<(usize, usize), Vec<Value>>,
     delivered_reasoning: HashMap<(usize, usize), String>,
     delivered_reasoning_bytes: usize,
     delivered_opaque_bytes: usize,
@@ -205,6 +212,8 @@ impl ResponsesStreamIn {
         self.retained_arguments_bytes = 0;
         self.delivered_content.clear();
         self.delivered_content_bytes = 0;
+        self.joined_text.clear();
+        self.delivered_annotations.clear();
         self.delivered_reasoning.clear();
         self.delivered_reasoning_bytes = 0;
         self.delivered_signature_bytes = 0;

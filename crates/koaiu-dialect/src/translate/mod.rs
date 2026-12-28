@@ -3,6 +3,9 @@
 
 #[cfg(feature = "async-stream")]
 mod async_stream;
+mod collect;
+mod native_merge;
+mod native_split;
 mod stop;
 mod stream_pipeline;
 
@@ -14,18 +17,26 @@ use futures_core::Stream;
 use serde_json::Value;
 
 use crate::{
-    Dialect, dialects,
+    Dialect,
+    diagnostics::{ConversionCode, ConversionDiagnostic, Omission},
+    dialects,
     error::{DialectError, Result},
-    ir::{ReturnContext, validate},
+    ir::{IrResponse, ReturnContext, controls::CarriesControl, validate},
+    terminal::{self, Failure},
 };
 
 pub use crate::dialects::responses::normalizer::{
     InstructionsEcho, ResponsesMetadataNormalizer, ResponsesTerminalOutputNormalizer,
 };
-pub use crate::ir::RequestOptions;
+pub use crate::ir::{RequestOptions, facts::ModelFacts};
 #[cfg(feature = "async-stream")]
 pub use async_stream::DialectStreamError;
-pub use stream_pipeline::{ChunkOutput, SseChunkTranslator};
+use native_split::SseOutput;
+
+pub use collect::{CollectLimits, ReplyCollector, ReplyError, ReplyLimit};
+pub use stream_pipeline::{
+    ChunkOutput, ConversionOutcome, SourceOutcome, SseChunkTranslator, StreamOutcome,
+};
 
 /// Upper bound on a single in-progress SSE event held in the translator
 /// buffer. Mirrors [`crate::sse::SseDecoder`] so an unterminated frame
@@ -189,23 +200,27 @@ impl DialectPair {
 
     /// Prepare a wire body and bind the reply to its exact conversion.
     /// Retry by preparing the original request again.
-    pub fn request_with_options(
+    ///
+    /// Takes `&Bytes`, an owned `Value`, or a request whose history was
+    /// checked with [`RequestReplay`](crate::reasoning::RequestReplay).
+    pub fn request_with_options<'a>(
         self,
-        body: &Bytes,
+        body: impl Into<RequestInput<'a>>,
         options: &RequestOptions,
     ) -> Result<RequestTranslation> {
-        self.prepare(RequestInput::Wire(body), options)
+        self.prepare(body.into(), options)
     }
 
     /// Translate into an editable JSON value, retaining unmodified wire
-    /// bytes where possible. Parsed input is consumed. Duplicate fields or
-    /// numeric spellings lost before this call cannot be recovered.
-    pub fn request_value(
+    /// bytes where possible. Takes the same input as
+    /// [`Self::request_with_options`]. Duplicate fields or numeric spellings
+    /// lost before this call cannot be recovered.
+    pub fn request_value<'a>(
         self,
-        input: RequestInput<'_>,
+        input: impl Into<RequestInput<'a>>,
         options: &RequestOptions,
     ) -> Result<RequestTranslation<TranslatedRequestBody>> {
-        self.prepare(input, options)
+        self.prepare(input.into(), options)
     }
 
     fn prepare<B: RequestOutput>(
@@ -215,15 +230,6 @@ impl DialectPair {
     ) -> Result<RequestTranslation<B>> {
         let from = self.client;
         let to = self.upstream;
-        let text = |d| {
-            matches!(
-                d,
-                Dialect::AnthropicMessages
-                    | Dialect::OpenAiResponses
-                    | Dialect::OpenAiChatCompletions
-                    | Dialect::GeminiGenerateContent
-            )
-        };
         let native_passthrough = from == to
             && matches!(
                 from,
@@ -235,7 +241,7 @@ impl DialectPair {
                     | Dialect::AudioRealtime
                     | Dialect::WebSearch
             );
-        if !(native_passthrough || text(from) && text(to)) {
+        if !(native_passthrough || is_text_dialect(from) && is_text_dialect(to)) {
             return Err(DialectError::UnsupportedPair { from, to });
         }
         let body = body.restore_reasoning(from, options.reasoning_text_limit)?;
@@ -244,13 +250,27 @@ impl DialectPair {
             options: ResponseOptions::default(),
             return_context: ReturnContext::new(options.reasoning_text_limit),
         };
-        let body = if from == to || matches!(&body, RequestInput::Wire(bytes) if bytes.is_empty()) {
-            B::native(body)?
-        } else {
-            translate_request(from, to, body, options, &mut reply.return_context)?
-        };
-        Ok(RequestTranslation { body, reply })
+        let (body, facts) =
+            if from == to || matches!(&body, RequestInput::Wire(bytes) if bytes.is_empty()) {
+                (B::native(body)?, None)
+            } else {
+                let (body, facts) =
+                    translate_request(from, to, body, options, &mut reply.return_context)?;
+                (body, Some(facts))
+            };
+        Ok(RequestTranslation { body, reply, facts })
     }
+}
+
+/// The protocols that take part in conversion. Others only pass through.
+fn is_text_dialect(dialect: Dialect) -> bool {
+    matches!(
+        dialect,
+        Dialect::AnthropicMessages
+            | Dialect::OpenAiResponses
+            | Dialect::OpenAiChatCompletions
+            | Dialect::GeminiGenerateContent
+    )
 }
 
 /// A prepared body and its single-use reply. Use [`Self::into_parts`] for a
@@ -259,6 +279,14 @@ impl DialectPair {
 pub struct RequestTranslation<B = Bytes> {
     body: B,
     reply: ResponseTranslator,
+    facts: Option<RequestFacts>,
+}
+
+/// Known only when conversion decoded the request.
+struct RequestFacts {
+    model: String,
+    stream: Option<bool>,
+    omissions: Vec<Omission>,
 }
 
 impl<B> RequestTranslation<B> {
@@ -266,6 +294,53 @@ impl<B> RequestTranslation<B> {
     #[must_use]
     pub fn body(&self) -> &B {
         &self.body
+    }
+
+    /// The model sent upstream, after applying any override. GenerateContent
+    /// carries it in the URL, so take it from here for that upstream.
+    ///
+    /// Returns `None` for a same-format or empty body. Those pass through
+    /// without being inspected and ignore the override.
+    #[must_use]
+    pub fn model(&self) -> Option<&str> {
+        self.facts.as_ref().map(|facts| facts.model.as_str())
+    }
+
+    /// Whether the converted request asks for a stream. An absent `stream`
+    /// field means `false`. GenerateContent selects the mode in the URL.
+    ///
+    /// Returns `None` for a body that passed through uninspected, and for a
+    /// GenerateContent client unless [`RequestOptions::with_streaming`] was set.
+    #[must_use]
+    pub fn is_streaming(&self) -> Option<bool> {
+        self.facts.as_ref().and_then(|facts| facts.stream)
+    }
+
+    /// Request controls the upstream format or model did not accept.
+    ///
+    /// `Some` with an empty slice means every control in the scope of
+    /// [`Omission`] was carried. `None` means the body passed through
+    /// uninspected, so nothing is known about it.
+    ///
+    /// ```
+    /// use bytes::Bytes;
+    /// use koaiu_dialect::{Dialect, DialectPair, diagnostics::Omission};
+    ///
+    /// let pair = DialectPair {
+    ///     client: Dialect::OpenAiChatCompletions,
+    ///     upstream: Dialect::AnthropicMessages,
+    /// };
+    /// let body = Bytes::from_static(
+    ///     br#"{"model":"m","seed":7,"messages":[{"role":"user","content":"hi"}]}"#,
+    /// );
+    /// let sent = pair.request(&body).unwrap();
+    /// assert_eq!(sent.model(), Some("m"));
+    /// assert_eq!(sent.is_streaming(), Some(false));
+    /// assert_eq!(sent.omissions(), Some(&[Omission::Control("/seed")][..]));
+    /// ```
+    #[must_use]
+    pub fn omissions(&self) -> Option<&[Omission]> {
+        self.facts.as_ref().map(|facts| facts.omissions.as_slice())
     }
 
     /// Transfer the body and its paired reply to the caller.
@@ -352,7 +427,7 @@ fn translate_request<B: RequestOutput>(
     body: RequestInput<'_>,
     options: &RequestOptions,
     return_context: &mut ReturnContext,
-) -> Result<B> {
+) -> Result<(B, RequestFacts)> {
     let mut ir = match from {
         Dialect::AnthropicMessages => dialects::anthropic::codec::decode_request(body)?,
         Dialect::OpenAiResponses => dialects::responses::codec::decode_request(body, options)?,
@@ -360,6 +435,9 @@ fn translate_request<B: RequestOutput>(
         Dialect::GeminiGenerateContent => dialects::gemini::codec::decode_request(body)?,
         _ => return Err(DialectError::UnsupportedPair { from, to }),
     };
+    if to == Dialect::GeminiGenerateContent {
+        return_context.record_call_ids(&ir.items);
+    }
     if let Some(model) = options
         .model_override
         .as_deref()
@@ -368,33 +446,61 @@ fn translate_request<B: RequestOutput>(
     {
         model.clone_into(&mut ir.model);
     }
+    if ir.model.trim().is_empty() {
+        return Err(ConversionDiagnostic::rejected(
+            from,
+            to,
+            "/model",
+            ConversionCode::InvalidRequest,
+        )
+        .into());
+    }
     if let Some(stream) = options.stream_override {
         ir.stream = Some(stream);
+    }
+    let mut facts = RequestFacts {
+        model: ir.model.clone(),
+        // A GenerateContent body never states the mode, so absence is unknown.
+        stream: ir
+            .stream
+            .or((from != Dialect::GeminiGenerateContent).then_some(false)),
+        omissions: Vec::new(),
+    };
+    let mut requested = std::mem::take(&mut ir.requested);
+    if options.model_facts.reasoning == Some(false) {
+        ir.thinking = None;
+        requested.reasoning_is_off();
     }
     validate::validate_request(&ir, to, options)?;
     if options.strips_foreign_replay() {
         validate::strip_foreign_reasoning(&mut ir, to);
     }
-    validate::adapt_controls(&mut ir, to, return_context);
-    match to {
+    validate::adapt_controls(&mut ir, to, &options.model_facts, return_context);
+    let mut finish = |out: &dyn CarriesControl| facts.omissions = requested.omitted_from(out);
+    let body = match to {
         Dialect::OpenAiResponses => {
-            let out = dialects::responses::codec::encode_request(ir)?;
+            let out = dialects::responses::codec::encode_request(ir, options)?;
+            finish(&out);
             B::encode(out)
         }
         Dialect::AnthropicMessages => {
             let out = dialects::anthropic::codec::encode_request(ir, options, return_context)?;
+            finish(&out);
             B::encode(out)
         }
         Dialect::OpenAiChatCompletions => {
             let out = dialects::chat::codec::encode_request(ir, return_context)?;
+            finish(&out);
             B::encode(out)
         }
         Dialect::GeminiGenerateContent => {
             let out = dialects::gemini::codec::encode_request(ir, options, return_context)?;
+            finish(&out);
             B::encode(out)
         }
         _ => Err(DialectError::UnsupportedPair { from, to }),
-    }
+    }?;
+    Ok((body, facts))
 }
 
 /// Preserve the original wire (including duplicate-field diagnostics) unless
@@ -404,6 +510,18 @@ pub enum RequestInput<'a> {
     Wire(&'a Bytes),
     /// Take ownership of a previously edited JSON value.
     Parsed(Value),
+}
+
+impl<'a> From<&'a Bytes> for RequestInput<'a> {
+    fn from(body: &'a Bytes) -> Self {
+        Self::Wire(body)
+    }
+}
+
+impl From<Value> for RequestInput<'_> {
+    fn from(body: Value) -> Self {
+        Self::Parsed(body)
+    }
 }
 
 impl RequestInput<'_> {
@@ -479,7 +597,6 @@ pub(crate) struct ReplayProjection(Option<DialectPair>);
 impl ReplayProjection {
     pub(crate) fn unrepresentable(self, path: impl Into<String>) -> Result<()> {
         if let Some(pair) = self.0 {
-            use crate::diagnostics::{ConversionCode, ConversionDiagnostic};
             return Err(ConversionDiagnostic::rejected(
                 pair.upstream,
                 pair.client,
@@ -558,7 +675,8 @@ impl ResponseTranslator {
             .unwrap_or_default()
     }
 
-    /// Convert one complete response. Unmodified native bytes are returned
+    /// Convert one complete successful response. For an unsuccessful HTTP
+    /// status use [`Self::error`]. Unmodified native bytes are returned
     /// in their original allocation. Native Responses can require metadata
     /// repair and native Chat can request reasoning normalization.
     pub fn json(self, body: Bytes) -> Result<Bytes> {
@@ -589,13 +707,54 @@ impl ResponseTranslator {
         self.project_json(RequestInput::Parsed(body))
     }
 
-    fn repair_native(self, value: &mut Value) -> Result<bool> {
+    /// Convert the body of an unsuccessful HTTP reply to the client's error
+    /// format. Use this instead of [`Self::json`] when the upstream status is
+    /// not a success, because error bodies are not valid responses everywhere.
+    ///
+    /// Always produces a body. A same-format body is returned unchanged. For
+    /// other pairs, an empty or unreadable body yields a generic message that
+    /// names the status. The class follows `status` first, then the
+    /// provider's own code. Messages are limited to 4 KiB and codes to 128
+    /// bytes. Provider details, request IDs and headers such as `retry-after`
+    /// are not converted. Send the client the status you consider correct.
+    ///
+    /// ```
+    /// use bytes::Bytes;
+    /// use koaiu_dialect::{Dialect, DialectPair};
+    ///
+    /// let pair = DialectPair {
+    ///     client: Dialect::OpenAiChatCompletions,
+    ///     upstream: Dialect::AnthropicMessages,
+    /// };
+    /// let body = Bytes::from_static(
+    ///     br#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#,
+    /// );
+    /// let (_, reply) = pair.request(&body).unwrap().into_parts();
+    /// let failed = Bytes::from_static(
+    ///     br#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#,
+    /// );
+    /// let error: serde_json::Value =
+    ///     serde_json::from_slice(&reply.error(429, failed)).unwrap();
+    /// assert_eq!(error["error"]["type"], "rate_limit_error");
+    /// assert_eq!(error["error"]["message"], "slow down");
+    /// ```
+    #[must_use]
+    pub fn error(self, status: u16, body: Bytes) -> Bytes {
+        let DialectPair { client, upstream } = self.pair;
+        if client == upstream {
+            return body;
+        }
+        let failure = Failure::from_http(upstream, status, &body);
+        failure.to_body(client).unwrap_or(body)
+    }
+
+    fn repair_native(&self, value: &mut Value) -> Result<bool> {
         let from = self.pair.upstream;
         if from == Dialect::OpenAiResponses {
             let changed = self.options.reconstruct_responses_terminal_output
                 && dialects::responses::terminal::normalize_responses_completion(value, false);
             let repaired = ResponsesMetadataNormalizer::new(self.options.response_created_at)
-                .with_instructions_echo(self.options.instructions_echo)
+                .with_instructions_echo(self.options.instructions_echo.clone())
                 .repair_response(value, true);
             return Ok(changed || repaired);
         }
@@ -610,12 +769,84 @@ impl ResponseTranslator {
         Ok(false)
     }
 
+    /// The type is single-use for callers. A collector needs one part to
+    /// decode the reply and one to encode it.
+    fn duplicate(&self) -> Self {
+        Self {
+            pair: self.pair,
+            options: self.options.clone(),
+            return_context: self.return_context.clone(),
+        }
+    }
+
+    fn failed(&self, failure: Failure) -> ReplyError {
+        let body = failure.to_body(self.pair.client).unwrap_or_default();
+        let failure = Box::new(failure);
+        ReplyError::Failed { failure, body }
+    }
+
+    /// The error for a native event or reply that [`terminal::reports_failure`].
+    /// A same-format value that already is an error body stays unchanged.
+    fn reported(&self, value: &Value) -> ReplyError {
+        let DialectPair { client, upstream } = self.pair;
+        let failure = Failure::reported(upstream, value);
+        let value = match upstream {
+            Dialect::GeminiGenerateContent => value.get("response").unwrap_or(value),
+            _ => value,
+        };
+        if client == upstream
+            && value.get("error").is_some_and(Value::is_object)
+            && value.get("status").is_none()
+        {
+            let body = Bytes::from(value.to_string());
+            let failure = Box::new(failure);
+            return ReplyError::Failed { failure, body };
+        }
+        self.failed(failure)
+    }
+
+    /// Reject a whole reply that failed or does not say how it ended.
+    fn check_complete(&self, value: &Value) -> std::result::Result<(), ReplyError> {
+        let from = self.pair.upstream;
+        if terminal::reports_failure(from, None, value) {
+            return Err(self.reported(value));
+        }
+        let is_named = |value: &Value, key: &str| {
+            let name = value.get(key).and_then(Value::as_str);
+            name.is_some_and(|name| !name.is_empty())
+        };
+        let is_complete = match from {
+            Dialect::OpenAiChatCompletions => value["choices"].as_array().is_some_and(|choices| {
+                !choices.is_empty() && choices.iter().all(|c| is_named(c, "finish_reason"))
+            }),
+            Dialect::OpenAiResponses => {
+                matches!(value["status"].as_str(), Some("completed" | "incomplete"))
+            }
+            Dialect::AnthropicMessages => is_named(value, "stop_reason"),
+            Dialect::GeminiGenerateContent => dialects::gemini::response_has_terminal(value),
+            from => {
+                let to = self.pair.client;
+                return Err(DialectError::UnsupportedPair { from, to }.into());
+            }
+        };
+        if is_complete {
+            Ok(())
+        } else {
+            Err(ReplyError::Truncated)
+        }
+    }
+
     fn project_json<B: JsonOutput>(self, body: RequestInput<'_>) -> Result<B> {
+        let ir = self.decode_reply(body)?;
+        self.encode_reply(ir)
+    }
+
+    fn decode_reply(&self, body: RequestInput<'_>) -> Result<IrResponse> {
         let from = self.pair.upstream;
         let to = self.pair.client;
         let mut ir = match from {
             Dialect::AnthropicMessages => {
-                dialects::anthropic::codec::decode_response(body, to, &self)?
+                dialects::anthropic::codec::decode_response(body, to, self)?
             }
             Dialect::OpenAiResponses => {
                 let mut value = body.response_value("responses response")?;
@@ -630,24 +861,32 @@ impl ResponseTranslator {
                     self.replay_projection(),
                 )?
             }
-            Dialect::OpenAiChatCompletions => dialects::chat::codec::decode_response(body, &self)?,
+            Dialect::OpenAiChatCompletions => dialects::chat::codec::decode_response(body, self)?,
             Dialect::GeminiGenerateContent => {
-                dialects::gemini::codec::decode_response(body, to, &self)?
+                dialects::gemini::codec::decode_response(body, to, self)?
             }
             _ => return Err(DialectError::UnsupportedPair { from, to }),
         };
         if let Some(stops) = &self.return_context.local_stops {
             stop::StopFilter::new(Arc::clone(stops)).apply(&mut ir);
         }
+        Ok(ir)
+    }
+
+    fn encode_reply<B: JsonOutput>(&self, ir: IrResponse) -> Result<B> {
+        let DialectPair {
+            client: to,
+            upstream: from,
+        } = self.pair;
         match to {
-            Dialect::OpenAiResponses => B::value(dialects::responses::codec::encode_response(
-                ir, from, &self,
-            )?),
+            Dialect::OpenAiResponses => {
+                B::value(dialects::responses::codec::encode_response(ir, from, self)?)
+            }
             Dialect::AnthropicMessages => {
-                B::encode(dialects::anthropic::codec::encode_response(ir))
+                B::encode(dialects::anthropic::codec::encode_response(ir)?)
             }
             Dialect::OpenAiChatCompletions => {
-                B::value(dialects::chat::codec::encode_response(ir, &self)?)
+                B::value(dialects::chat::codec::encode_response(ir, self)?)
             }
             Dialect::GeminiGenerateContent => B::value(dialects::gemini::codec::encode_response(
                 ir,
@@ -655,6 +894,95 @@ impl ResponseTranslator {
             )?),
             _ => Err(DialectError::UnsupportedPair { from, to }),
         }
+    }
+
+    /// Collect an SSE reply into one JSON body for a client that did not ask
+    /// for a stream. Works without a runtime. The caller reads the source and
+    /// chooses the limits.
+    pub fn collect(self, limits: CollectLimits) -> ReplyCollector {
+        ReplyCollector::new(self, limits)
+    }
+
+    /// Write one complete JSON reply as SSE for a client that asked for a
+    /// stream. Works without a runtime.
+    ///
+    /// The events carry the identities, tool order, stop reason and counts of
+    /// the reply. Their boundaries are synthetic, because a whole reply does
+    /// not record its timing. Fields that exist only in streams, such as
+    /// sequence numbers, are new. A Messages stream has zero counts where its
+    /// format requires a number that the reply does not have, so read usage
+    /// for accounting from `body`.
+    ///
+    /// `max_bytes` limits the output. No part of it is delivered on an error.
+    /// To convert JSON that arrives in chunks, use `json_stream`.
+    ///
+    /// ```
+    /// use bytes::Bytes;
+    /// use koaiu_dialect::{Dialect, DialectPair};
+    ///
+    /// let pair = DialectPair {
+    ///     client: Dialect::OpenAiChatCompletions,
+    ///     upstream: Dialect::AnthropicMessages,
+    /// };
+    /// let body = Bytes::from_static(
+    ///     br#"{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+    /// );
+    /// let (_, reply) = pair.request(&body).unwrap().into_parts();
+    /// let whole = Bytes::from_static(
+    ///     br#"{"id":"msg","type":"message","role":"assistant","model":"m",
+    ///     "content":[{"type":"text","text":"Hello"}],"stop_reason":"end_turn",
+    ///     "stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":1}}"#,
+    /// );
+    /// let events = reply.sse_from_json(&whole, 1 << 20).unwrap();
+    /// assert!(events.starts_with(b"data: {"));
+    /// assert!(events.ends_with(b"data: [DONE]\n\n"));
+    /// ```
+    pub fn sse_from_json(
+        self,
+        body: &[u8],
+        max_bytes: usize,
+    ) -> std::result::Result<Bytes, ReplyError> {
+        let DialectPair { client, upstream } = self.pair;
+        let mut value: Value = serde_json::from_slice(body).map_err(|error| {
+            if error.is_eof() {
+                ReplyError::Truncated
+            } else {
+                DialectError::InvalidJson("whole reply").into()
+            }
+        })?;
+        let mut out = SseOutput::new(max_bytes);
+        if client == upstream {
+            let include_usage = self.options.chat_include_usage;
+            self.repair_native(&mut value)?;
+            self.check_complete(&value)?;
+            native_split::split(client, value, include_usage, &mut out)?;
+            return Ok(out.bytes.into());
+        }
+        self.check_complete(&value)?;
+        let mut whole = self.decode_reply(RequestInput::Parsed(value))?;
+        if let Some(error) = &whole.error {
+            return Err(self.failed(Failure::decoded(upstream, error)));
+        }
+        let mut outbound =
+            stream_pipeline::client_stream(&self).ok_or(DialectError::UnsupportedPair {
+                from: upstream,
+                to: client,
+            })?;
+        if let Some(stop) = whole.stop_sequence.take() {
+            outbound.set_stop_sequence(stop);
+        }
+        let projection = self.replay_projection();
+        for event in whole.into_events() {
+            stream_pipeline::project_ir(
+                vec![event],
+                projection,
+                &mut None,
+                &mut outbound,
+                &mut out.bytes,
+            )?;
+            out.check()?;
+        }
+        Ok(out.bytes.into())
     }
 
     /// Process SSE bytes synchronously without a runtime or timer.
@@ -770,6 +1098,7 @@ impl ResponsesRounds {
                 options: self.options.clone(),
                 return_context: self.return_context.clone(),
             },
+            facts: None,
         }
     }
 }

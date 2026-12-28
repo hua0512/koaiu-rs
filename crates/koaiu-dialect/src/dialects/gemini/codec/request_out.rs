@@ -88,7 +88,8 @@ pub(crate) fn encode_request(
         extra: Map::new(),
     });
 
-    let model_id = koaiu_models::google::strip_models_prefix(&ir.model);
+    let rules_model = options.model_facts.rules(&ir.model);
+    let model_id = koaiu_models::google::strip_models_prefix(rules_model);
     let structured_error_key = options.native_gemini_tool_media;
     let nested_tool_media = options.native_gemini_tool_media
         && (model_id.starts_with("gemini-3") || model_id.starts_with("gemini-4"));
@@ -178,7 +179,7 @@ pub(crate) fn encode_request(
     }
 
     let generation_config = encode_generation_config(
-        &ir.model,
+        rules_model,
         ir.thinking.as_ref(),
         &ir.sampling,
         ir.output_format.as_ref(),
@@ -825,4 +826,33 @@ fn file_data_from_uri(uri: &str) -> Option<Part> {
         }),
         ..Part::default()
     })
+}
+
+impl crate::ir::controls::CarriesControl for gemini::Request {
+    fn carries(&self, path: &'static str, control: &crate::ir::controls::Control) -> bool {
+        use crate::ir::controls::Control;
+        let _ = path;
+        let Some(config) = &self.generation_config else {
+            return false;
+        };
+        match control {
+            Control::Temperature => config.temperature.is_some(),
+            Control::TopP => config.top_p.is_some(),
+            Control::TopK => config.top_k.is_some(),
+            Control::PresencePenalty => config.extra.contains_key("presencePenalty"),
+            Control::FrequencyPenalty => config.extra.contains_key("frequencyPenalty"),
+            // Gemini models get an explicit setting. Others default to off.
+            Control::Reasoning { off } => *off || config.thinking_config.is_some(),
+            Control::OutputFormat => config.response_mime_type.is_some(),
+            Control::ServiceTier
+            | Control::Metadata { .. }
+            | Control::Verbosity
+            | Control::Logprobs
+            | Control::TopLogprobs
+            | Control::Store(_)
+            | Control::MaxToolCalls
+            | Control::Field
+            | Control::Unrecognized(_) => false,
+        }
+    }
 }

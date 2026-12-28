@@ -23,7 +23,9 @@ pub fn is_image_only_model(model: &str) -> bool {
 pub fn normalize_supported_image_model(model: &str, action: ImageAction) -> Option<Cow<'_, str>> {
     let model = model.trim();
     let lower = crate::ingress::lowercase(model);
-    if crate::openai::is_gpt_image(&lower) || crate::google::is_native_image_model(&lower) {
+    if crate::openai::image_profile(&lower).is_some()
+        || crate::google::is_native_image_model(&lower)
+    {
         return Some(lower);
     }
 

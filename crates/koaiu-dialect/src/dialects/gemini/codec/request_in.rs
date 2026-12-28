@@ -12,8 +12,8 @@ use crate::{
         ThinkingConfig,
     },
     ir::{
-        IrAllowedToolsMode, IrCallSignature, IrContentPart, IrExtraControls, IrInputItem, IrMedia,
-        IrMediaKind, IrMediaSource, IrNativeHistoryKind, IrOpenAiControls, IrOutputFormat,
+        CallIds, IrAllowedToolsMode, IrCallSignature, IrContentPart, IrExtraControls, IrInputItem,
+        IrMedia, IrMediaKind, IrMediaSource, IrNativeHistoryKind, IrOpenAiControls, IrOutputFormat,
         IrReasoningItem, IrReasoningReplay, IrRequest, IrRole, IrSampling, IrSystemBlock,
         IrThinkingMode, IrThinkingRequest, IrTool, IrToolArguments, IrToolCall, IrToolCallKind,
         IrToolChoice, IrToolKind, IrToolResult, IrToolResultContent, IrToolSelector, IrWebSearch,
@@ -26,6 +26,7 @@ pub(crate) fn decode_request(body: crate::translate::RequestInput<'_>) -> Result
     let req: gemini::Request = body
         .decode()
         .map_err(|_| DialectError::InvalidJson("gemini request"))?;
+    let requested = crate::ir::controls::RequestedControls::from_gemini(&req);
 
     let model = req
         .extra
@@ -63,7 +64,12 @@ pub(crate) fn decode_request(body: crate::translate::RequestInput<'_>) -> Result
     }
 
     let mut pending_call_ids: HashMap<String, VecDeque<String>> = HashMap::new();
-    let mut next_call_id = 0u64;
+    let explicit_ids = req.contents.iter().flat_map(|content| &content.parts);
+    let explicit_ids = explicit_ids.flat_map(|part| {
+        let call = part.function_call.iter().map(|call| &call.id);
+        call.chain(part.function_response.iter().map(|result| &result.id))
+    });
+    let mut call_ids = CallIds::besides(explicit_ids.cloned().collect());
 
     for (content_idx, content) in req.contents.into_iter().enumerate() {
         let content_path = format!("/contents/{content_idx}");
@@ -111,9 +117,7 @@ pub(crate) fn decode_request(body: crate::translate::RequestInput<'_>) -> Result
             if let Some(call) = function_call {
                 flush_message(&mut items, &mut message_parts);
                 let call_id = if call.id.is_empty() {
-                    let id = format!("call_{next_call_id}");
-                    next_call_id += 1;
-                    id
+                    call_ids.fresh()
                 } else {
                     call.id
                 };
@@ -158,9 +162,7 @@ pub(crate) fn decode_request(body: crate::translate::RequestInput<'_>) -> Result
                 {
                     id
                 } else {
-                    let id = format!("call_{next_call_id}");
-                    next_call_id += 1;
-                    id
+                    call_ids.fresh()
                 };
                 let (ir_content, is_error) =
                     decode_gemini_function_response(resp.response, resp.parts, &part_path);
@@ -365,6 +367,7 @@ pub(crate) fn decode_request(body: crate::translate::RequestInput<'_>) -> Result
             ..Default::default()
         },
         web_search,
+        requested,
     })
 }
 

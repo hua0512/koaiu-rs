@@ -11,6 +11,8 @@ use std::collections::HashSet;
 /// A Responses request body.
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub(crate) struct Request {
+    /// Empty when the client omits it. Conversion then needs an override.
+    #[serde(default)]
     pub model: String,
     /// `input` is a bare string or an array of input items (omitted when
     /// `prompt` template or `previous_response_id` supplies the turn).

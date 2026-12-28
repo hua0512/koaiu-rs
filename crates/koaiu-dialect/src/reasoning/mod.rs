@@ -3,9 +3,11 @@
 
 mod chat_gemini;
 mod preflight;
+mod request;
+mod signed_ids;
 mod stream;
 
-use std::ops::ControlFlow;
+use std::{collections::HashSet, ops::ControlFlow};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
@@ -18,21 +20,19 @@ pub(crate) use self::chat_gemini::{
     ParsedChatGeminiSig, chat_text_sig_detail_inline, extract_google_extra_signature,
     is_chat_gemini_text_sig_entry, parse_chat_signed_id, parse_chat_text_sig_carrier,
 };
+pub(crate) use self::signed_ids::unsigned_chat_ids;
 pub(crate) use self::stream::{
     ChatReasoningStream, ReasoningAssembler, display_text, validate_reasoning_details,
 };
 pub use self::{
     chat_gemini::{
-        ChatGeminiRewriteReport, chat_text_sig_detail_ref, clean_foreign_chat_gemini_signatures,
-        collect_chat_gemini_sig_keys, encode_chat_signed_id_inline, encode_chat_signed_id_ref,
-        gemini_sig_key, rewrite_chat_gemini_signatures_for_passthrough, strip_chat_signed_id,
+        ChatGeminiRewriteReport, chat_text_sig_detail_ref, encode_chat_signed_id_inline,
+        encode_chat_signed_id_ref, gemini_sig_key, rewrite_chat_gemini_signatures_for_passthrough,
+        strip_chat_signed_id,
     },
-    preflight::{
-        GeminiCleanReport, ResponsesPreflightCleanReport, clean_foreign_anthropic_thinking,
-        clean_foreign_compatible_reasoning, clean_foreign_gemini_thought_signatures,
-        clean_foreign_responses_artifacts, is_gemini_thought_signature_refusal,
-        request_may_need_cleaning, strip_gemini_thought_signatures,
-        visit_unreconstructable_compaction_materials,
+    preflight::strip_gemini_thought_signatures,
+    request::{
+        ReplayCleaning, ReplayTrust, RequestReplay, UnrecoverableHistory, UnrecoverableReason,
     },
 };
 
@@ -48,6 +48,7 @@ const ANTHROPIC_THINKING_SIGNATURE: &str = "anthropic_thinking_signature";
 const ANTHROPIC_REDACTED_THINKING: &str = "anthropic_redacted_thinking";
 const RESPONSES_ENCRYPTED_CONTENT: &str = "responses_encrypted_content";
 const RESPONSES_ENCRYPTED_FUNCTION_ARGS: &str = "responses_encrypted_function_args";
+const GEMINI_SIGNATURE_KEY: &str = "gemini_signature_key";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,9 +58,37 @@ struct GeminiSignature {
     signature: String,
 }
 
+/// Opaque entries that count towards the limits. Chat's carriers for Gemini
+/// text signatures are not among them, because its decoder resolves them first.
+pub(crate) fn opaque_reasoning_materials(value: &Value) -> impl Iterator<Item = &Value> {
+    entries_requiring_origin(value).filter(|entry| !is_chat_text_signature(entry))
+}
+
+/// Whether an entry of `reasoning_details` carries a Gemini text signature in
+/// the form that Chat clients receive.
+fn is_chat_text_signature(entry: &Value) -> bool {
+    entry.as_object().is_some_and(is_chat_gemini_text_sig_entry)
+}
+
+/// The signature that an entry only wraps. `Unsigned` means that the entry is
+/// opaque as a whole.
+fn wrapped_signature(entry: &Value) -> ParsedChatGeminiSig<'_> {
+    let text = |key: &str| entry.get(key).and_then(Value::as_str);
+    let is_bare = entry.as_object().is_some_and(|fields| fields.len() == 2);
+    match (text("type"), text("signature")) {
+        (Some("gemini_signature"), Some(signature)) if is_bare => ParsedChatGeminiSig::Inline {
+            own_id: "",
+            signature: signature.to_owned(),
+        },
+        _ if is_chat_text_signature(entry) => {
+            parse_chat_text_sig_carrier(text("data").unwrap_or_default())
+        }
+        _ => ParsedChatGeminiSig::Unsigned,
+    }
+}
+
 /// Enumerate opaque material that needs origin verification before reuse.
-#[must_use = "opaque material must be checked before it can be replayed"]
-pub fn opaque_reasoning_materials(value: &Value) -> impl Iterator<Item = &Value> {
+fn entries_requiring_origin(value: &Value) -> impl Iterator<Item = &Value> {
     let values = match value {
         Value::Array(items) => items.as_slice(),
         value => std::slice::from_ref(value),
@@ -82,13 +111,10 @@ pub fn opaque_reasoning_materials(value: &Value) -> impl Iterator<Item = &Value>
 /// `anthropic_thinking_signature`, `anthropic_redacted_thinking`, and
 /// `responses_encrypted_content`) are opaque by construction and require origin
 /// proof like any unknown extension.
-pub(super) fn requires_origin(value: &Value) -> bool {
+fn requires_origin(value: &Value) -> bool {
     let Some(object) = value.as_object() else {
         return !value.is_null();
     };
-    if is_chat_gemini_text_sig_entry(object) {
-        return false;
-    }
     let field = match object.get("type").and_then(Value::as_str) {
         Some("reasoning.text") => "text",
         Some("reasoning.summary") => "summary",
@@ -102,11 +128,6 @@ pub(super) fn requires_origin(value: &Value) -> bool {
             "type" | "id" | "index" | "format" | "signature"
         ) && key != field
     })
-}
-
-/// Unknown carriers require verification.
-pub(super) fn needs_origin(material: &Value) -> bool {
-    opaque_reasoning_materials(material).next().is_some()
 }
 
 /// Client-carried replay data is untrusted until its origin proof is checked.
@@ -209,10 +230,11 @@ pub(super) fn responses_encrypted_function_args_value(
 }
 
 /// The proof records the actual provider wire, independently of the ingress.
-#[must_use]
-pub fn replay_material_dialect(material: &Value) -> koaiu_protocol::Dialect {
+fn replay_material_dialect(material: &Value) -> koaiu_protocol::Dialect {
     match material.get("type").and_then(Value::as_str) {
-        Some("gemini_signature") => koaiu_protocol::Dialect::GeminiGenerateContent,
+        Some("gemini_signature" | GEMINI_SIGNATURE_KEY) => {
+            koaiu_protocol::Dialect::GeminiGenerateContent
+        }
         Some(ANTHROPIC_THINKING_SIGNATURE | ANTHROPIC_REDACTED_THINKING) => {
             koaiu_protocol::Dialect::AnthropicMessages
         }
@@ -232,6 +254,10 @@ pub enum ReplayMaterialRef<'a> {
     Borrowed(&'a Value),
     Owned(Value),
     GeminiSignature(&'a str),
+    /// A reference to a Gemini signature that the issuer of the reference
+    /// stored, by its [`gemini_sig_key`]. Chat clients receive it in call IDs
+    /// and `reasoning_details`.
+    GeminiSignatureKey(&'a str),
     AnthropicThinkingSignature(&'a str),
     AnthropicRedactedThinking(&'a str),
     ResponsesEncryptedContent {
@@ -295,6 +321,12 @@ impl Serialize for ReplayMaterialRef<'_> {
                 map.serialize_entry("type", "gemini_signature")?;
                 map.end()
             }
+            Self::GeminiSignatureKey(key) => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("key", key)?;
+                map.serialize_entry("type", GEMINI_SIGNATURE_KEY)?;
+                map.end()
+            }
             Self::AnthropicThinkingSignature(signature) => {
                 let mut map = serializer.serialize_map(Some(2))?;
                 map.serialize_entry("signature", signature)?;
@@ -332,12 +364,16 @@ impl Serialize for ReplayMaterialRef<'_> {
 }
 
 impl ReplayMaterialRef<'_> {
+    /// The format of the upstream that issued the material, which can differ
+    /// from the format of the request that carries it.
     #[must_use]
     pub fn dialect(&self) -> Dialect {
         match self {
             Self::Borrowed(value) => replay_material_dialect(value),
             Self::Owned(value) => replay_material_dialect(value),
-            Self::GeminiSignature(_) => Dialect::GeminiGenerateContent,
+            Self::GeminiSignature(_) | Self::GeminiSignatureKey(_) => {
+                Dialect::GeminiGenerateContent
+            }
             Self::AnthropicThinkingSignature(_) | Self::AnthropicRedactedThinking(_) => {
                 Dialect::AnthropicMessages
             }
@@ -352,6 +388,7 @@ impl ReplayMaterialRef<'_> {
             Self::Borrowed(value) => value.clone(),
             Self::Owned(value) => value,
             Self::GeminiSignature(signature) => gemini_material(signature),
+            Self::GeminiSignatureKey(key) => json!({"type": GEMINI_SIGNATURE_KEY, "key": key}),
             Self::AnthropicThinkingSignature(signature) => anthropic_thinking_material(signature),
             Self::AnthropicRedactedThinking(data) => anthropic_redacted_material(data),
             Self::ResponsesEncryptedContent {
@@ -365,44 +402,56 @@ impl ReplayMaterialRef<'_> {
         }
     }
 
+    /// Visit each part that needs proof of its origin. One Chat carrier can
+    /// hold several, next to plain text that needs none. A Gemini signature or
+    /// a reference to one is shown as such, whatever wraps it.
     pub fn visit_opaque_materials<B>(
         &self,
         mut visit: impl FnMut(ReplayMaterialRef<'_>) -> ControlFlow<B>,
     ) -> ControlFlow<B> {
-        match self {
-            Self::Borrowed(value) => {
-                for entry in opaque_reasoning_materials(value) {
-                    visit(ReplayMaterialRef::Borrowed(entry))?;
-                }
-            }
-            Self::Owned(value) => {
-                for entry in opaque_reasoning_materials(value) {
-                    visit(ReplayMaterialRef::Borrowed(entry))?;
-                }
-            }
+        let value = match self {
+            Self::Borrowed(value) => value,
+            Self::Owned(value) => value,
             Self::GeminiSignature(signature) => {
-                visit(ReplayMaterialRef::GeminiSignature(signature))?
+                return visit(ReplayMaterialRef::GeminiSignature(signature));
+            }
+            Self::GeminiSignatureKey(key) => {
+                return visit(ReplayMaterialRef::GeminiSignatureKey(key));
             }
             Self::AnthropicThinkingSignature(signature) => {
-                visit(ReplayMaterialRef::AnthropicThinkingSignature(signature))?
+                return visit(ReplayMaterialRef::AnthropicThinkingSignature(signature));
             }
             Self::AnthropicRedactedThinking(data) => {
-                visit(ReplayMaterialRef::AnthropicRedactedThinking(data))?
+                return visit(ReplayMaterialRef::AnthropicRedactedThinking(data));
             }
             Self::ResponsesEncryptedContent {
                 item_type,
                 encrypted_content,
-            } => visit(ReplayMaterialRef::ResponsesEncryptedContent {
-                item_type,
-                encrypted_content,
-            })?,
+            } => {
+                return visit(ReplayMaterialRef::ResponsesEncryptedContent {
+                    item_type,
+                    encrypted_content,
+                });
+            }
             Self::ResponsesEncryptedFunctionArgs {
                 item_type,
                 encrypted_function_args,
-            } => visit(ReplayMaterialRef::ResponsesEncryptedFunctionArgs {
-                item_type,
-                encrypted_function_args,
-            })?,
+            } => {
+                return visit(ReplayMaterialRef::ResponsesEncryptedFunctionArgs {
+                    item_type,
+                    encrypted_function_args,
+                });
+            }
+        };
+        for entry in entries_requiring_origin(value) {
+            match wrapped_signature(entry) {
+                ParsedChatGeminiSig::Unsigned => visit(ReplayMaterialRef::Borrowed(entry))?,
+                wrapped => {
+                    if let Some(material) = wrapped.material() {
+                        visit(material)?;
+                    }
+                }
+            }
         }
         ControlFlow::Continue(())
     }
@@ -436,14 +485,6 @@ fn decode_anthropic_thinking_signature_ref(encoded: &str) -> Result<Option<Repla
 ///
 /// Recognized carriers decode to logical material. Other encrypted bytes
 /// remain bound to their issuer.
-pub(super) fn decode_responses_encrypted_carrier(
-    item_type: &str,
-    encoded: &str,
-) -> Result<Option<Value>> {
-    Ok(decode_responses_encrypted_carrier_ref(item_type, encoded)?
-        .map(ReplayMaterialRef::into_value))
-}
-
 pub(super) fn decode_responses_encrypted_carrier_ref<'a>(
     item_type: &'a str,
     encoded: &'a str,
@@ -556,14 +597,34 @@ fn visit_replay_items<'a, B>(
     }
     for item in items {
         if dialect == Dialect::OpenAiChatCompletions {
-            let mut chat_fields = Vec::new();
-            chat_gemini::collect_chat_gemini_replay_materials(item, &mut chat_fields);
-            for field in chat_fields {
-                if let ControlFlow::Break(done) = visit(ReplayMaterialRef::Owned(field))? {
+            for call in array_items(item.get("tool_calls")) {
+                if let Some(signature) = extract_google_extra_signature(call.get("extra_content"))
+                    && signature != SKIP_THOUGHT_SIGNATURE
+                    && let ControlFlow::Break(done) =
+                        visit(ReplayMaterialRef::GeminiSignature(signature))?
+                {
                     return Ok(ControlFlow::Break(done));
                 }
             }
         } else if let ControlFlow::Break(done) = visit_replay_carrier(item, dialect, visit)? {
+            return Ok(ControlFlow::Break(done));
+        }
+        if let ControlFlow::Break(done) = visit_signed_ids(item, dialect, visit)? {
+            return Ok(ControlFlow::Break(done));
+        }
+    }
+    Ok(ControlFlow::Continue(()))
+}
+
+fn visit_signed_ids<B>(
+    item: &Value,
+    dialect: Dialect,
+    visit: &mut impl FnMut(ReplayMaterialRef<'_>) -> Result<ControlFlow<B>>,
+) -> Result<ControlFlow<B>> {
+    for id in signed_ids::ids_of(item, dialect) {
+        if let Some(material) = parse_chat_signed_id(id).material()
+            && let ControlFlow::Break(done) = visit(material)?
+        {
             return Ok(ControlFlow::Break(done));
         }
     }
@@ -706,6 +767,11 @@ fn visit_gemini_part_signatures<'a, B>(
                 return Ok(ControlFlow::Break(done));
             }
         }
+        if let ControlFlow::Break(done) =
+            visit_signed_ids(part, Dialect::GeminiGenerateContent, visit)?
+        {
+            return Ok(ControlFlow::Break(done));
+        }
     }
     Ok(ControlFlow::Continue(()))
 }
@@ -717,40 +783,71 @@ pub fn visit_request_replay_materials<B>(
     dialect: Dialect,
     visit: &mut impl FnMut(ReplayMaterialRef<'_>) -> Result<ControlFlow<B>>,
 ) -> Result<ControlFlow<B>> {
+    visit_request_items(&request_items(body, dialect), dialect, visit)
+}
+
+/// The items, blocks, messages or parts that can carry replay material.
+fn request_items(body: &Value, dialect: Dialect) -> Vec<&Value> {
     match dialect {
-        Dialect::OpenAiResponses => {
-            visit_replay_items(array_items(body.get("input")), dialect, visit)
-        }
+        Dialect::OpenAiResponses => array_items(body.get("input")).collect(),
+        Dialect::OpenAiChatCompletions => array_items(body.get("messages")).collect(),
+        Dialect::GeminiGenerateContent => gemini_request_parts(body).collect(),
         Dialect::AnthropicMessages => {
             let blocks = array_items(body.get("messages"))
                 .flat_map(|message| array_items(message.get("content")))
+                // Only a reply has this one.
                 .filter(|block| {
-                    matches!(
-                        block.get("type").and_then(Value::as_str),
-                        Some("thinking" | "redacted_thinking" | "tool_use")
-                    )
+                    block
+                        .get("type")
+                        .is_none_or(|kind| kind != "signature_delta")
                 });
-            visit_replay_items(blocks, dialect, visit)
+            blocks.collect()
         }
-        Dialect::OpenAiChatCompletions => {
-            visit_replay_items(array_items(body.get("messages")), dialect, visit)
-        }
-        Dialect::GeminiGenerateContent => {
-            visit_gemini_part_signatures(gemini_request_parts(body), visit)
-        }
-        _ => Ok(ControlFlow::Continue(())),
+        _ => Vec::new(),
     }
 }
 
-/// Collect owned, sensitive request replay values. This can copy entire payloads.
-/// For a bounded scan use [visit_request_replay_materials] and stop early.
-pub fn request_replay_fields(body: &Value, dialect: Dialect) -> Result<Vec<Value>> {
-    let mut fields = Vec::new();
-    let _ = visit_request_replay_materials(body, dialect, &mut |material| {
-        fields.push(material.into_value());
-        Ok(ControlFlow::<()>::Continue(()))
-    })?;
-    Ok(fields)
+fn visit_request_items<B>(
+    items: &[&Value],
+    dialect: Dialect,
+    visit: &mut impl FnMut(ReplayMaterialRef<'_>) -> Result<ControlFlow<B>>,
+) -> Result<ControlFlow<B>> {
+    let items = items.iter().copied();
+    match dialect {
+        Dialect::GeminiGenerateContent => visit_gemini_part_signatures(items, visit),
+        _ => visit_replay_items(items, dialect, visit),
+    }
+}
+
+/// Keys of the Gemini signatures in a request, newest first, up to the limit
+/// for replay material. Malformed carriers are left out.
+fn gemini_signature_keys(body: &Value, dialect: Dialect) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut seen = HashSet::new();
+    for item in request_items(body, dialect).into_iter().rev() {
+        let mut found = Vec::new();
+        let _ = visit_request_items(&[item], dialect, &mut |material| {
+            Ok(material.visit_opaque_materials(|material| {
+                match material {
+                    ReplayMaterialRef::GeminiSignature(signature) => {
+                        found.push(gemini_sig_key(signature));
+                    }
+                    ReplayMaterialRef::GeminiSignatureKey(key) => found.push(key.to_owned()),
+                    _ => {}
+                }
+                ControlFlow::<()>::Continue(())
+            }))
+        });
+        for key in found.into_iter().rev() {
+            if keys.len() == koaiu_protocol::MAX_REPLAY_OPAQUE_REASONING_MATERIALS {
+                return keys;
+            }
+            if seen.insert(key.clone()) {
+                keys.push(key);
+            }
+        }
+    }
+    keys
 }
 
 /// Visit response replay material in wire order, borrowing fields where possible.
@@ -796,17 +893,6 @@ pub fn visit_response_replay_materials<B>(
         }
         _ => Ok(ControlFlow::Continue(())),
     }
-}
-
-/// Collect owned, sensitive response replay values. This can copy entire payloads.
-/// For a bounded scan use [visit_response_replay_materials] and stop early.
-pub fn response_replay_fields(body: &Value, dialect: Dialect) -> Result<Vec<Value>> {
-    let mut fields = Vec::new();
-    let _ = visit_response_replay_materials(body, dialect, &mut |material| {
-        fields.push(material.into_value());
-        Ok(ControlFlow::<()>::Continue(()))
-    })?;
-    Ok(fields)
 }
 
 /// Map an explicit effort label to the target wire representation.

@@ -17,8 +17,12 @@ use crate::{
         },
     },
     error::{DialectError, Result},
-    ir::stream::{FastDeltaFacts, InboundStream, OutboundStream},
+    ir::{
+        reply::ReplyFold,
+        stream::{FastDeltaFacts, InboundStream, OutboundStream},
+    },
     sse::{SseDecodeError, SseDecoder, SseEvent, WireSseFrame, serialize_sse_into},
+    terminal::{Failure, reports_failure},
 };
 
 use super::{
@@ -39,18 +43,80 @@ pub struct ChunkOutput {
     pub bytes: Bytes,
     /// First conversion failure, after the last valid frame.
     pub error: Option<DialectError>,
+    /// What is known after this call. Read the final value from
+    /// [`SseChunkTranslator::finish`], because `error` can stay empty
+    /// when the provider fails or the stream is cut short.
+    pub outcome: StreamOutcome,
 }
 
-impl ChunkOutput {
-    pub(super) fn from_result(result: Result<Bytes>) -> Self {
-        match result {
-            Ok(bytes) => Self { bytes, error: None },
-            Err(error) => Self {
-                bytes: Bytes::new(),
-                error: Some(error),
-            },
-        }
+/// Source completion and conversion result, reported separately because a
+/// failed source can also be impossible to convert.
+///
+/// ```
+/// use bytes::Bytes;
+/// use koaiu_dialect::{Dialect, DialectPair, translate::SourceOutcome};
+///
+/// let pair = DialectPair {
+///     client: Dialect::OpenAiResponses,
+///     upstream: Dialect::AnthropicMessages,
+/// };
+/// let body = Bytes::from_static(br#"{"model":"m","input":"hi"}"#);
+/// let mut chunks = pair.request(&body).unwrap().into_parts().1.chunks();
+/// let start = br#"data: {"type":"message_start","message":{"id":"a","model":"m"}}"#;
+/// let _ = chunks.push(Bytes::from([start.as_slice(), b"\n\n"].concat()));
+///
+/// // The connection closed early. The client still gets a failure event.
+/// let end = chunks.finish();
+/// assert!(end.error.is_none() && !end.bytes.is_empty());
+/// assert_eq!(end.outcome.source, SourceOutcome::Truncated);
+/// assert!(!end.outcome.succeeded());
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct StreamOutcome {
+    /// What the upstream stream proved about its own completion.
+    pub source: SourceOutcome,
+    /// Whether the output represents that stream.
+    pub conversion: ConversionOutcome,
+}
+
+impl StreamOutcome {
+    /// Whether the source completed and its output was converted. This is
+    /// `false` for [`SourceOutcome::Unverified`], where neither is known.
+    #[must_use]
+    pub const fn succeeded(self) -> bool {
+        matches!(self.source, SourceOutcome::Completed)
+            && matches!(self.conversion, ConversionOutcome::Converted)
     }
+}
+
+/// Evidence of completion found in the upstream stream.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum SourceOutcome {
+    /// No terminal event has arrived yet. This stays the final value if a
+    /// conversion failure stopped the translator from reading further.
+    Pending,
+    /// The provider ended the stream itself. This includes stops for a token
+    /// limit or a content filter, and does not prove that usage was reported.
+    Completed,
+    /// The provider reported a failure or cancelled the response.
+    Failed,
+    /// Input ended without the terminal evidence this protocol requires.
+    Truncated,
+    /// The bytes passed through without inspection. Nothing is known.
+    Unverified,
+}
+
+/// Whether the translator could represent the stream for the client.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ConversionOutcome {
+    /// No conversion failure so far.
+    Converted,
+    /// The translator returned an error, or ended the client's stream with a
+    /// failure event the provider did not send, for example at a size limit.
+    Failed,
 }
 
 /// Incremental SSE translation obtained from [`super::ResponseTranslator::chunks`].
@@ -74,6 +140,10 @@ pub struct SseChunkTranslator {
     replay_projection: super::ReplayProjection,
     stop_filter: Option<super::stop::StopFilter>,
     source_facts: SourceCompletionFacts,
+    failure: Option<Box<Failure>>,
+    source_ended: bool,
+    emitted_failure: bool,
+    conversion_failed: bool,
 }
 
 redacted_debug!(ChunkOutput, SseChunkTranslator);
@@ -87,8 +157,45 @@ enum SseMachine {
     },
 }
 
+/// The encoder for the client's format, if it takes part in conversion.
+pub(super) fn client_stream(reply: &ResponseTranslator) -> Option<OutboundStream> {
+    let options = &reply.options;
+    let context = &reply.return_context;
+    let created_at = || {
+        options
+            .response_created_at
+            .unwrap_or_else(crate::dialects::responses::normalizer::unix_timestamp)
+    };
+    Some(match reply.pair.client {
+        Dialect::OpenAiResponses => {
+            OutboundStream::Responses(ResponsesStreamOut::new(context.clone(), created_at()))
+        }
+        Dialect::AnthropicMessages => OutboundStream::Anthropic(AnthropicStreamOut::new()),
+        Dialect::OpenAiChatCompletions => OutboundStream::Chat(ChatStreamOut::new(
+            reply.pair.upstream,
+            created_at(),
+            context.reasoning_text_limit,
+            options.chat_include_usage,
+            options.gemini_signature_recorder.clone(),
+        )),
+        Dialect::GeminiGenerateContent => OutboundStream::Gemini(GeminiStreamOut::new()),
+        _ => return None,
+    })
+}
+
 impl SseChunkTranslator {
     pub(super) fn new(reply: ResponseTranslator) -> Self {
+        let is_native = reply.pair.client == reply.pair.upstream;
+        let outbound = (!is_native).then(|| client_stream(&reply)).flatten();
+        Self::with_outbound(reply, outbound)
+    }
+
+    /// Decode a cross-format stream into one reply. Produces no bytes.
+    pub(super) fn folding(reply: ResponseTranslator, limit: usize) -> Self {
+        Self::with_outbound(reply, Some(OutboundStream::Reply(ReplyFold::new(limit))))
+    }
+
+    fn with_outbound(reply: ResponseTranslator, outbound: Option<OutboundStream>) -> Self {
         let from = reply.pair.upstream;
         let to = reply.pair.client;
         let replay_projection = reply.replay_projection();
@@ -96,63 +203,38 @@ impl SseChunkTranslator {
         let mut context = reply.return_context;
         let text_limit = context.reasoning_text_limit;
         let stop_filter = context.local_stops.take().map(super::stop::StopFilter::new);
-        let created_at = || {
-            options
-                .response_created_at
-                .unwrap_or_else(crate::dialects::responses::normalizer::unix_timestamp)
-        };
-        let machine = if from == to {
-            if from == Dialect::OpenAiChatCompletions {
-                SseMachine::ChatNative(crate::reasoning::ChatReasoningStream::new(text_limit))
+        let machine =
+            if from == to {
+                if from == Dialect::OpenAiChatCompletions {
+                    SseMachine::ChatNative(crate::reasoning::ChatReasoningStream::new(text_limit))
+                } else {
+                    SseMachine::Passthrough
+                }
             } else {
-                SseMachine::Passthrough
-            }
-        } else {
-            let inbound =
-                match from {
-                    Dialect::OpenAiResponses => Some(InboundStream::Responses(
-                        ResponsesStreamIn::new(to, text_limit, replay_projection),
-                    )),
-                    Dialect::AnthropicMessages => Some(InboundStream::Anthropic(
-                        AnthropicStreamIn::new(context.clone(), replay_projection),
-                    )),
-                    Dialect::OpenAiChatCompletions => Some(InboundStream::Chat(ChatStreamIn::new(
-                        to,
-                        options.openai_response_model,
-                        context.clone(),
-                    ))),
-                    Dialect::GeminiGenerateContent => Some(InboundStream::Gemini(
-                        GeminiStreamIn::new(to, context.clone(), replay_projection),
-                    )),
-                    _ => None,
-                };
-            let outbound = match to {
-                Dialect::OpenAiResponses => Some(OutboundStream::Responses(
-                    ResponsesStreamOut::new(context, created_at()),
-                )),
-                Dialect::AnthropicMessages => {
-                    Some(OutboundStream::Anthropic(AnthropicStreamOut::new()))
+                let inbound =
+                    match from {
+                        Dialect::OpenAiResponses => Some(InboundStream::Responses(
+                            ResponsesStreamIn::new(to, text_limit, replay_projection),
+                        )),
+                        Dialect::AnthropicMessages => Some(InboundStream::Anthropic(
+                            AnthropicStreamIn::new(context, replay_projection),
+                        )),
+                        Dialect::OpenAiChatCompletions => Some(InboundStream::Chat(
+                            ChatStreamIn::new(to, options.openai_response_model, context),
+                        )),
+                        Dialect::GeminiGenerateContent => Some(InboundStream::Gemini(
+                            GeminiStreamIn::new(to, context, replay_projection),
+                        )),
+                        _ => None,
+                    };
+                match (inbound, outbound) {
+                    (Some(inbound), Some(outbound)) => SseMachine::CrossDialect {
+                        inbound: Box::new(inbound),
+                        outbound: Box::new(outbound),
+                    },
+                    _ => SseMachine::Passthrough,
                 }
-                Dialect::OpenAiChatCompletions => Some(OutboundStream::Chat(ChatStreamOut::new(
-                    from,
-                    created_at(),
-                    text_limit,
-                    options.chat_include_usage,
-                    options.gemini_signature_recorder,
-                ))),
-                Dialect::GeminiGenerateContent => {
-                    Some(OutboundStream::Gemini(GeminiStreamOut::new()))
-                }
-                _ => None,
             };
-            match (inbound, outbound) {
-                (Some(inbound), Some(outbound)) => SseMachine::CrossDialect {
-                    inbound: Box::new(inbound),
-                    outbound: Box::new(outbound),
-                },
-                _ => SseMachine::Passthrough,
-            }
-        };
 
         Self {
             closed: false,
@@ -173,6 +255,62 @@ impl SseChunkTranslator {
             replay_projection,
             stop_filter,
             source_facts: SourceCompletionFacts::default(),
+            failure: None,
+            source_ended: false,
+            emitted_failure: false,
+            conversion_failed: false,
+        }
+    }
+
+    fn source_outcome(&self) -> SourceOutcome {
+        let facts = self.source_facts;
+        if self.is_passthrough() || !super::is_text_dialect(self.from) {
+            SourceOutcome::Unverified
+        } else if facts.failed {
+            SourceOutcome::Failed
+        } else if facts.terminal || (self.source_ended && facts.terminal_at_eof()) {
+            SourceOutcome::Completed
+        } else if self.source_ended {
+            SourceOutcome::Truncated
+        } else {
+            SourceOutcome::Pending
+        }
+    }
+
+    /// The failure that the provider reported, once the source is
+    /// [`SourceOutcome::Failed`]. The client's stream carries it too, in its
+    /// own format, so no second look at the source is needed.
+    #[must_use]
+    pub fn failure(&self) -> Option<&Failure> {
+        self.failure.as_deref()
+    }
+
+    /// Attach the current outcome. A conversion failure is permanent.
+    fn output(&mut self, bytes: Bytes, error: Option<DialectError>) -> ChunkOutput {
+        let source = self.source_outcome();
+        // A failure event is faithful if the source failed or was cut short.
+        self.conversion_failed |= error.is_some()
+            || (self.emitted_failure
+                && matches!(source, SourceOutcome::Pending | SourceOutcome::Completed));
+        ChunkOutput {
+            bytes,
+            error,
+            outcome: StreamOutcome {
+                source,
+                conversion: if self.conversion_failed {
+                    ConversionOutcome::Failed
+                } else {
+                    ConversionOutcome::Converted
+                },
+            },
+        }
+    }
+
+    #[cfg(feature = "async-stream")]
+    pub(super) fn project_frame(&mut self, frame: WireSseFrame) -> ChunkOutput {
+        match self.project_wire_frame(frame) {
+            Ok(bytes) => self.output(bytes, None),
+            Err(error) => self.output(Bytes::new(), Some(error)),
         }
     }
 
@@ -181,7 +319,27 @@ impl SseChunkTranslator {
         self.from
     }
 
-    #[cfg(feature = "async-stream")]
+    /// What was collected so far. `None` unless built with [`Self::folding`].
+    pub(super) fn fold(&self) -> Option<&ReplyFold> {
+        match &self.machine {
+            SseMachine::CrossDialect { outbound, .. } => match outbound.as_ref() {
+                OutboundStream::Reply(fold) => Some(fold),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub(super) fn into_fold(self) -> Option<ReplyFold> {
+        match self.machine {
+            SseMachine::CrossDialect { outbound, .. } => match *outbound {
+                OutboundStream::Reply(fold) => Some(fold),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     pub(super) fn source_facts(&self) -> SourceCompletionFacts {
         self.source_facts
     }
@@ -249,7 +407,7 @@ impl SseChunkTranslator {
     /// original allocation. A chunk can contain many complete events.
     pub fn push(&mut self, chunk: Bytes) -> ChunkOutput {
         if self.closed {
-            return ChunkOutput::from_result(Ok(Bytes::new()));
+            return self.output(Bytes::new(), None);
         }
         let mut unlimited = usize::MAX;
         let output = self.start_chunk(chunk, &mut unlimited);
@@ -264,7 +422,7 @@ impl SseChunkTranslator {
 
     pub(super) fn start_chunk(&mut self, chunk: Bytes, budget: &mut usize) -> ChunkOutput {
         if let Err(error) = self.validate_pair() {
-            return ChunkOutput::from_result(Err(error));
+            return self.output(Bytes::new(), Some(error));
         }
         if self.is_passthrough()
             && !matches!(
@@ -272,14 +430,13 @@ impl SseChunkTranslator {
                 Dialect::AnthropicMessages | Dialect::GeminiGenerateContent
             )
         {
-            return ChunkOutput::from_result(Ok(chunk));
+            return self.output(chunk, None);
         }
         debug_assert!(self.pending_chunk.is_empty());
         self.pending_chunk = chunk;
         self.advance(budget)
     }
 
-    #[cfg(feature = "async-stream")]
     pub(super) fn has_pending_chunk(&self) -> bool {
         !self.pending_chunk.is_empty()
     }
@@ -347,10 +504,7 @@ impl SseChunkTranslator {
             }
         }
         let bytes = single_frame.unwrap_or_else(|| Bytes::from(out));
-        ChunkOutput {
-            bytes,
-            error: failure,
-        }
+        self.output(bytes, failure)
     }
 
     fn project_responses_raw_frame(
@@ -450,7 +604,7 @@ impl SseChunkTranslator {
     }
 
     /// Project a single pre-framed [`WireSseFrame`].
-    pub(super) fn project_wire_frame(&mut self, frame: WireSseFrame) -> Result<Bytes> {
+    fn project_wire_frame(&mut self, frame: WireSseFrame) -> Result<Bytes> {
         self.validate_pair()?;
         if frame.raw().len() > MAX_SSE_EVENT_BYTES {
             return Err(DialectError::SseParse(MAX_SSE_EVENT_BYTES));
@@ -516,17 +670,16 @@ impl SseChunkTranslator {
     /// Finish an unterminated event and flush the output protocol once.
     pub fn finish(&mut self) -> ChunkOutput {
         if std::mem::replace(&mut self.closed, true) {
-            return ChunkOutput::from_result(Ok(Bytes::new()));
+            return self.output(Bytes::new(), None);
         }
+        self.source_ended = true;
         if self.is_passthrough() {
-            return ChunkOutput::from_result(Ok(self.decoder.take_remainder().into()));
+            let remainder = self.decoder.take_remainder().into();
+            return self.output(remainder, None);
         }
         let mut out = Vec::new();
         let error = self.flush(&mut out).err();
-        ChunkOutput {
-            bytes: Bytes::from(out),
-            error,
-        }
+        self.output(Bytes::from(out), error)
     }
 
     fn flush(&mut self, out: &mut Vec<u8>) -> Result<()> {
@@ -573,6 +726,10 @@ impl SseChunkTranslator {
         };
         for event in &events {
             self.source_facts.observe(self.from, event);
+            if self.source_facts.failed && self.failure.is_none() {
+                let failure = Failure::reported(self.from, &event.data);
+                self.failure = Some(Box::new(failure));
+            }
         }
         if matches!(&self.machine, SseMachine::Passthrough)
             && !self.chat_normalization.applies(self.from)
@@ -663,8 +820,10 @@ impl SseChunkTranslator {
                     serialize_sse_into(&event, &mut out);
                 }
                 SseMachine::CrossDialect { inbound, outbound } => {
+                    let events = inbound.push(&event)?;
+                    self.emitted_failure |= has_failure(&events);
                     project_ir(
-                        inbound.push(&event)?,
+                        events,
                         self.replay_projection,
                         &mut self.stop_filter,
                         outbound,
@@ -699,8 +858,10 @@ impl SseChunkTranslator {
                 if self.source_facts.terminal {
                     inbound.mark_source_done();
                 }
+                let events = inbound.finish()?;
+                self.emitted_failure |= has_failure(&events);
                 project_ir(
-                    inbound.finish()?,
+                    events,
                     self.replay_projection,
                     &mut self.stop_filter,
                     outbound,
@@ -713,7 +874,13 @@ impl SseChunkTranslator {
     }
 }
 
-fn project_ir(
+fn has_failure(events: &[crate::ir::stream::IrStreamEvent]) -> bool {
+    events
+        .iter()
+        .any(|event| matches!(event, crate::ir::stream::IrStreamEvent::Failed { .. }))
+}
+
+pub(super) fn project_ir(
     events: Vec<crate::ir::stream::IrStreamEvent>,
     projection: super::ReplayProjection,
     filter: &mut Option<super::stop::StopFilter>,
@@ -787,6 +954,15 @@ pub(super) fn is_done_sentinel(block: &str) -> bool {
 
 static RESPONSE_FINDER: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
     std::sync::LazyLock::new(|| memchr::memmem::Finder::new(b"response"));
+
+static ERROR_FINDER: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
+    std::sync::LazyLock::new(|| memchr::memmem::Finder::new(b"\"error\""));
+
+/// Whether a frame may report a provider failure. Escaped quotes keep ordinary
+/// text from matching, and a false match only costs a parse.
+fn may_report_error(raw: &[u8]) -> bool {
+    ERROR_FINDER.find(raw).is_some() && !every_field_is_null(raw, b"\"error\"")
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ResponsesPrefilterAction {
@@ -922,7 +1098,7 @@ fn can_bypass_chat_native_raw_frame(
     } else if memchr::memmem::find(raw, b"prompt_tokens").is_some() {
         return false;
     }
-    if !every_field_is_null(raw, b"\"finish_reason\"") {
+    if !every_field_is_null(raw, b"\"finish_reason\"") || may_report_error(raw) {
         return false;
     }
     if !already_unsupported_choices
@@ -944,7 +1120,7 @@ fn classify_responses_raw_frame(
     raw: &[u8],
     terminal_output: Option<&ResponsesTerminalOutputNormalizer>,
 ) -> ResponsesPrefilterAction {
-    if contains_unicode_escape(raw) {
+    if contains_unicode_escape(raw) || may_report_error(raw) {
         return ResponsesPrefilterAction::FullParse;
     }
     let track_emitted_output =
@@ -1315,6 +1491,8 @@ impl<'de> serde::Deserialize<'de> for ToolDeltaProbe {
 pub(super) struct SourceCompletionFacts {
     pub(super) terminal: bool,
     pub(super) usage: bool,
+    /// The provider itself reported an unsuccessful end.
+    pub(super) failed: bool,
     anthropic_stop_reason: bool,
     chat_finish_reason: bool,
     unsupported_chat_choices: bool,
@@ -1328,6 +1506,7 @@ impl SourceCompletionFacts {
             .get("type")
             .and_then(serde_json::Value::as_str)
             .or(event.event.as_deref());
+        self.failed |= reports_failure(from, event.event.as_deref(), &event.data);
         match from {
             Dialect::AnthropicMessages => {
                 if kind == Some("message_delta") {
@@ -1421,7 +1600,12 @@ impl SourceCompletionFacts {
 
     #[cfg(feature = "async-stream")]
     pub(super) fn complete_at_eof(self) -> bool {
-        self.usage && (self.terminal || (self.chat_finish_reason && !self.unsupported_chat_choices))
+        self.usage && self.terminal_at_eof()
+    }
+
+    /// Some Chat providers close the connection instead of sending `[DONE]`.
+    pub(super) fn terminal_at_eof(self) -> bool {
+        self.terminal || (self.chat_finish_reason && !self.unsupported_chat_choices)
     }
 }
 

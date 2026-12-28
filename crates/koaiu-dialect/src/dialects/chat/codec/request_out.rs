@@ -755,3 +755,29 @@ fn normalize_chat_messages(
     }
     out
 }
+
+impl crate::ir::controls::CarriesControl for Request {
+    fn carries(&self, path: &'static str, control: &crate::ir::controls::Control) -> bool {
+        use crate::ir::controls::{Control, carries_metadata, field_name};
+        let extra = |name: &str| self.extra.contains_key(name);
+        match control {
+            Control::Temperature => self.temperature.is_some(),
+            Control::TopP => self.top_p.is_some(),
+            Control::TopK => extra("top_k"),
+            Control::PresencePenalty => extra("presence_penalty"),
+            Control::FrequencyPenalty => extra("frequency_penalty"),
+            // An omitted effort leaves the model's default reasoning on.
+            Control::Reasoning { .. } => self.reasoning_effort.is_some(),
+            Control::OutputFormat => self.response_format.is_some(),
+            Control::ServiceTier => self.service_tier.is_some(),
+            Control::Metadata { entries } => carries_metadata(self.metadata.as_ref(), *entries),
+            Control::Verbosity => extra("verbosity"),
+            Control::Logprobs => extra("logprobs"),
+            Control::TopLogprobs => extra("top_logprobs"),
+            Control::Store(store) => self.extra.get("store") == Some(&Value::Bool(*store)),
+            Control::MaxToolCalls => extra("max_tool_calls"),
+            Control::Field => extra(field_name(path)),
+            Control::Unrecognized(name) => extra(name),
+        }
+    }
+}

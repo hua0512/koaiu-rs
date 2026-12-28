@@ -10,6 +10,8 @@ use serde_json::{Map, Value};
 /// An Anthropic Messages request body (`POST /v1/messages`).
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub(crate) struct Request {
+    /// Empty when the client omits it. Conversion then needs an override.
+    #[serde(default)]
     pub model: String,
     pub messages: Vec<Message>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -65,7 +67,7 @@ impl Content {
     /// Consume the content into a block list without cloning existing blocks,
     /// promoting the bare-string form to a single text block.
     #[must_use]
-    pub fn into_blocks(self) -> Vec<ContentBlock> {
+    pub(crate) fn into_blocks(self) -> Vec<ContentBlock> {
         match self {
             Content::Text(s) => vec![ContentBlock::text(s)],
             Content::Blocks(blocks) => blocks,
@@ -198,7 +200,7 @@ pub(crate) fn responses_error_type(value: &Value, code: &str) -> &'static str {
 impl ContentBlock {
     /// Convenience constructor for a plain text block.
     #[must_use]
-    pub fn text(text: impl Into<String>) -> Self {
+    pub(crate) fn text(text: impl Into<String>) -> Self {
         ContentBlock::Known(KnownBlock::Text {
             text: text.into(),
             extra: Map::new(),

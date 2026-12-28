@@ -1,22 +1,23 @@
 //! [`crate::ir::stream::IrStreamEvent`] → Google Gemini `streamGenerateContent?alt=sse` encoder.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
 use crate::{
+    DialectError, Result,
     dialects::gemini::{
         self,
         codec::{encode_gemini_usage, ir_stop_reason_to_gemini},
-        grounding::{
-            MAX_GROUNDING_CITATION_BYTES, MAX_GROUNDING_CITATIONS, collect_grounding_annotation,
-        },
+        grounding::{GroundingMetadata, MAX_GROUNDING_CITATION_BYTES, MAX_GROUNDING_CITATIONS},
     },
     ir::{
         IrCallSignature, IrReasoningReplay, IrStopReason, IrUsage,
+        joined_text::{JoinedText, char_range},
         stream::{IrStreamEvent, OutboundSseFrame},
     },
     sse::{SseEvent, serialize_sse_payload_into},
+    tools::arguments::{completed_object, is_unfinished},
     translate::MAX_SSE_EVENT_BYTES,
 };
 
@@ -28,6 +29,7 @@ struct OpenGeminiOutTool {
     name: String,
     thought_signature: Option<String>,
     arguments: String,
+    done: bool,
 }
 
 #[derive(Debug, Default)]
@@ -35,9 +37,15 @@ pub(crate) struct GeminiStreamOut {
     terminal_sent: bool,
     response_id: String,
     model: String,
-    accumulated_text: String,
-    annotations: Vec<Value>,
-    annotations_bytes: usize,
+    /// The visible text, to count positions in bytes. Text without a slot
+    /// has no citations.
+    text: JoinedText<Option<usize>>,
+    retained_text: String,
+    text_cut: bool,
+    grounding: GroundingMetadata,
+    annotations: Vec<(usize, Value)>,
+    grounding_entries: usize,
+    grounding_bytes: usize,
     open_tools: BTreeMap<usize, OpenGeminiOutTool>,
     open_tools_bytes: usize,
     emitted_signatures: HashSet<usize>,
@@ -78,10 +86,25 @@ impl GeminiStreamOut {
         Self::default()
     }
 
-    fn record_retained_text(&mut self, text: &str) {
-        if self.accumulated_text.len().saturating_add(text.len()) <= MAX_GROUNDING_TEXT_BYTES {
-            self.accumulated_text.push_str(text);
+    fn record_text(&mut self, slot: Option<usize>, text: &str) {
+        self.text.push(slot, text);
+        self.text_cut |=
+            self.retained_text.len().saturating_add(text.len()) > MAX_GROUNDING_TEXT_BYTES;
+        if !self.text_cut {
+            self.retained_text.push_str(text);
         }
+    }
+
+    /// Whether a source of this size can still be kept until the end.
+    fn charge_grounding(&mut self, bytes: usize) -> bool {
+        let total = self.grounding_bytes.saturating_add(bytes);
+        let fits = self.grounding_entries < MAX_GROUNDING_CITATIONS
+            && total <= MAX_GROUNDING_CITATION_BYTES;
+        if fits {
+            self.grounding_entries += 1;
+            self.grounding_bytes = total;
+        }
+        fits
     }
 
     fn write_text_chunk(&self, text: &str, thought: bool, out: &mut Vec<u8>) {
@@ -99,37 +122,71 @@ impl GeminiStreamOut {
         serialize_sse_payload_into(None, &payload, out);
     }
 
-    pub(crate) fn push_into(&mut self, event: IrStreamEvent, out: &mut Vec<u8>) {
+    pub(crate) fn push_into(&mut self, event: IrStreamEvent, out: &mut Vec<u8>) -> Result<()> {
         if self.terminal_sent {
-            return;
+            return Ok(());
         }
         match event {
-            IrStreamEvent::TextDelta { text, .. } | IrStreamEvent::RefusalDelta { text, .. } => {
-                if text.is_empty() {
-                    return;
-                }
-                self.record_retained_text(&text);
+            IrStreamEvent::TextDelta { slot, text, .. } if !text.is_empty() => {
+                self.record_text(Some(slot), &text);
                 self.write_text_chunk(&text, false, out);
             }
+            IrStreamEvent::RefusalDelta { text, .. } if !text.is_empty() => {
+                self.record_text(None, &text);
+                self.write_text_chunk(&text, false, out);
+            }
+            IrStreamEvent::TextDelta { .. } | IrStreamEvent::RefusalDelta { .. } => {}
             IrStreamEvent::ReasoningDelta { text, .. } => {
                 if text.is_empty() {
-                    return;
+                    return Ok(());
                 }
                 self.write_text_chunk(&text, true, out);
             }
             other => {
-                for frame in self.push_cold(other) {
+                for frame in self.push_cold(other)? {
                     frame.write_to(out);
                 }
             }
         }
+        Ok(())
     }
 
-    fn push_cold(&mut self, event: IrStreamEvent) -> Vec<OutboundSseFrame> {
-        if self.terminal_sent {
-            return Vec::new();
+    fn charge_tool_bytes(&mut self, additional: usize) -> Result<()> {
+        let next = self.open_tools_bytes.saturating_add(additional);
+        if next > MAX_SSE_EVENT_BYTES {
+            return Err(DialectError::UnexpectedShape(
+                "tool arguments exceeded stream byte limit",
+            ));
         }
-        match event {
+        self.open_tools_bytes = next;
+        Ok(())
+    }
+
+    /// Send finished calls in the order they were made. A later call that
+    /// finishes first waits, because the position of a part has a meaning.
+    fn flush_tools(&mut self) -> Vec<OutboundSseFrame> {
+        let mut parts = Vec::new();
+        while let Some(entry) = self.open_tools.first_entry() {
+            let tool = entry.get();
+            // Whether malformed arguments are an error depends on the stop.
+            if !tool.done || completed_object(&tool.arguments).is_err() {
+                break;
+            }
+            let tool = entry.remove();
+            self.open_tools_bytes = self.open_tools_bytes.saturating_sub(tool.arguments.len());
+            parts.extend(encode_out_tool_part(tool));
+        }
+        parts
+            .into_iter()
+            .map(|part| self.part_chunk(vec![part]))
+            .collect()
+    }
+
+    fn push_cold(&mut self, event: IrStreamEvent) -> Result<Vec<OutboundSseFrame>> {
+        if self.terminal_sent {
+            return Ok(Vec::new());
+        }
+        Ok(match event {
             IrStreamEvent::Start { id, model, .. } => {
                 if !id.is_empty() {
                     self.response_id = id;
@@ -144,14 +201,12 @@ impl GeminiStreamOut {
             | IrStreamEvent::ReasoningDelta { .. } => {
                 unreachable!("hot deltas are written directly in push_into")
             }
-            IrStreamEvent::TextAnnotation { annotation, .. } => {
-                if self.annotations.len() < MAX_GROUNDING_CITATIONS {
-                    let bytes = crate::json_serialized_len(&annotation.raw).unwrap_or(0);
-                    if self.annotations_bytes.saturating_add(bytes) <= MAX_GROUNDING_CITATION_BYTES
-                    {
-                        self.annotations_bytes += bytes;
-                        self.annotations.push(annotation.raw);
-                    }
+            IrStreamEvent::TextAnnotation {
+                slot, annotation, ..
+            } => {
+                let bytes = crate::json_serialized_len(&annotation.raw).unwrap_or(usize::MAX);
+                if self.charge_grounding(bytes) {
+                    self.annotations.push((slot, annotation.raw));
                 }
                 Vec::new()
             }
@@ -172,7 +227,7 @@ impl GeminiStreamOut {
                     || self.emitted_signatures.len() >= MAX_GROUNDING_CITATIONS
                     || !self.emitted_signatures.insert(slot)
                 {
-                    return Vec::new();
+                    return Ok(Vec::new());
                 }
                 vec![self.part_chunk(vec![gemini::Part {
                     text: Some(String::new()),
@@ -188,7 +243,9 @@ impl GeminiStreamOut {
                 thought_signature,
             } => {
                 if self.open_tools.len() >= MAX_OPEN_TOOLS && !self.open_tools.contains_key(&slot) {
-                    return Vec::new();
+                    return Err(DialectError::UnexpectedShape(
+                        "tool call count exceeded stream limit",
+                    ));
                 }
                 let sig = match thought_signature {
                     Some(IrCallSignature::Gemini(s)) if !s.is_empty() => Some(s),
@@ -201,6 +258,7 @@ impl GeminiStreamOut {
                         name,
                         thought_signature: sig,
                         arguments: String::new(),
+                        done: false,
                     },
                 ) {
                     self.open_tools_bytes =
@@ -209,10 +267,10 @@ impl GeminiStreamOut {
                 Vec::new()
             }
             IrStreamEvent::ToolCallArgsDelta { slot, delta } => {
-                if let Some(tool) = self.open_tools.get_mut(&slot)
-                    && self.open_tools_bytes.saturating_add(delta.len()) <= MAX_SSE_EVENT_BYTES
-                {
-                    self.open_tools_bytes += delta.len();
+                if self.open_tools.contains_key(&slot) {
+                    self.charge_tool_bytes(delta.len())?;
+                }
+                if let Some(tool) = self.open_tools.get_mut(&slot) {
                     tool.arguments.push_str(&delta);
                 }
                 Vec::new()
@@ -222,7 +280,7 @@ impl GeminiStreamOut {
                     self.open_tools_bytes =
                         self.open_tools_bytes.saturating_sub(tool.arguments.len());
                 }
-                Vec::new()
+                self.flush_tools()
             }
             IrStreamEvent::ToolCallDone {
                 slot,
@@ -232,69 +290,38 @@ impl GeminiStreamOut {
                 if let Some(args) = final_arguments
                     && let Some(tool) = self.open_tools.get_mut(&slot)
                 {
-                    let next_bytes = self
-                        .open_tools_bytes
-                        .saturating_sub(tool.arguments.len())
-                        .saturating_add(args.len());
-                    if next_bytes <= MAX_SSE_EVENT_BYTES {
-                        self.open_tools_bytes = next_bytes;
-                        tool.arguments = args;
-                    }
-                }
-                if close_item && let Some(tool) = self.open_tools.remove(&slot) {
                     self.open_tools_bytes =
                         self.open_tools_bytes.saturating_sub(tool.arguments.len());
-                    return vec![self.part_chunk(vec![encode_out_tool_part(tool)])];
+                    tool.arguments = args;
+                    let bytes = tool.arguments.len();
+                    self.charge_tool_bytes(bytes)?;
                 }
-                Vec::new()
+                if let Some(tool) = self.open_tools.get_mut(&slot) {
+                    tool.done |= close_item;
+                }
+                self.flush_tools()
             }
             IrStreamEvent::WebSearch {
                 query,
-                hits,
+                mut hits,
                 rendered_text,
                 ..
             } => {
+                // The end of the stream reports searches and citations together.
                 if query.is_some() || !hits.is_empty() {
-                    let mut metadata = Map::new();
-                    if let Some(query) = query {
-                        let queries: Vec<String> = query
-                            .split("; ")
-                            .map(str::trim)
-                            .filter(|q| !q.is_empty())
-                            .map(str::to_owned)
-                            .collect();
-                        if !queries.is_empty() {
-                            metadata.insert("webSearchQueries".to_owned(), json!(queries));
-                        }
-                    }
-                    let chunks: Vec<Value> = hits
-                        .into_iter()
-                        .map(|hit| json!({ "web": { "uri": hit.url, "title": hit.title } }))
-                        .collect();
-                    metadata.insert("groundingChunks".to_owned(), Value::Array(chunks));
-                    let mut data = json!({
-                        "candidates": [{
-                            "index": 0,
-                            "content": { "role": "model", "parts": [] },
-                            "groundingMetadata": Value::Object(metadata),
-                        }],
-                    });
-                    if !self.response_id.is_empty() {
-                        data["responseId"] = Value::String(self.response_id.clone());
-                    }
-                    if !self.model.is_empty() {
-                        data["modelVersion"] = Value::String(self.model.clone());
-                    }
-                    return vec![OutboundSseFrame::Event(SseEvent { event: None, data })];
+                    let query = query.filter(|query| self.charge_grounding(query.len()));
+                    hits.retain(|hit| self.charge_grounding(hit.url.len() + hit.title.len()));
+                    self.grounding.add_search(query.as_deref(), &hits);
+                    return Ok(Vec::new());
                 }
                 if let Some(text) = rendered_text
                     && !text.is_empty()
                 {
-                    self.record_retained_text(&text);
-                    return vec![self.part_chunk(vec![gemini::Part {
+                    self.record_text(None, &text);
+                    return Ok(vec![self.part_chunk(vec![gemini::Part {
                         text: Some(text),
                         ..gemini::Part::default()
-                    }])];
+                    }])]);
                 }
                 Vec::new()
             }
@@ -302,7 +329,7 @@ impl GeminiStreamOut {
                 self.usage = Some(usage);
                 Vec::new()
             }
-            IrStreamEvent::Finish { reason } => self.on_finish(reason),
+            IrStreamEvent::Finish { reason } => self.on_finish(reason)?,
             IrStreamEvent::Failed { code, message, .. } => self.on_failed(code, message),
             IrStreamEvent::TextStart { .. }
             | IrStreamEvent::TextDone { .. }
@@ -311,7 +338,7 @@ impl GeminiStreamOut {
             | IrStreamEvent::ReasoningDone { .. }
             | IrStreamEvent::Ping
             | IrStreamEvent::ServiceTier(_) => Vec::new(),
-        }
+        })
     }
 
     fn part_chunk(&self, parts: Vec<gemini::Part>) -> OutboundSseFrame {
@@ -333,12 +360,28 @@ impl GeminiStreamOut {
         OutboundSseFrame::Event(SseEvent { event: None, data })
     }
 
-    fn on_finish(&mut self, reason: IrStopReason) -> Vec<OutboundSseFrame> {
+    fn take_grounding(&mut self) -> Option<Value> {
+        let mut grounding = std::mem::take(&mut self.grounding);
+        let known_chars = self.text_cut.then(|| self.retained_text.chars().count());
+        for (slot, mut annotation) in std::mem::take(&mut self.annotations) {
+            self.text.place(Some(slot), &mut annotation);
+            let end = char_range(&annotation).map(|(_, end)| end);
+            let is_known = known_chars.is_none_or(|known| end.is_none_or(|end| end <= known));
+            // Without its text, a citation still names its source.
+            let text = if is_known { &self.retained_text } else { "" };
+            grounding.add_citation(&annotation, text, None);
+        }
+        grounding.into_value()
+    }
+
+    fn on_finish(&mut self, reason: IrStopReason) -> Result<Vec<OutboundSseFrame>> {
         self.terminal_sent = true;
-        let parts: Vec<gemini::Part> = std::mem::take(&mut self.open_tools)
+        let parts = std::mem::take(&mut self.open_tools)
             .into_values()
+            // A part cannot say that its arguments were cut off.
+            .filter(|tool| !(reason.stops_early() && is_unfinished(&tool.arguments)))
             .map(encode_out_tool_part)
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         let mut candidate = json!({
             "index": 0,
             "finishReason": ir_stop_reason_to_gemini(reason),
@@ -349,26 +392,8 @@ impl GeminiStreamOut {
                 "parts": parts,
             });
         }
-        if !self.annotations.is_empty() {
-            let mut url_to_chunk = HashMap::new();
-            let mut grounding_chunks = Vec::new();
-            let mut grounding_supports = Vec::new();
-            for ann in &self.annotations {
-                collect_grounding_annotation(
-                    ann,
-                    &self.accumulated_text,
-                    None,
-                    &mut url_to_chunk,
-                    &mut grounding_chunks,
-                    &mut grounding_supports,
-                );
-            }
-            if !grounding_chunks.is_empty() {
-                candidate["groundingMetadata"] = json!({
-                    "groundingChunks": grounding_chunks,
-                    "groundingSupports": grounding_supports,
-                });
-            }
+        if let Some(metadata) = self.take_grounding() {
+            candidate["groundingMetadata"] = metadata;
         }
         let mut data = json!({
             "candidates": [candidate],
@@ -382,7 +407,10 @@ impl GeminiStreamOut {
         if !self.model.is_empty() {
             data["modelVersion"] = Value::String(self.model.clone());
         }
-        vec![OutboundSseFrame::Event(SseEvent { event: None, data })]
+        Ok(vec![OutboundSseFrame::Event(SseEvent {
+            event: None,
+            data,
+        })])
     }
 
     fn on_failed(&mut self, code: Option<String>, message: String) -> Vec<OutboundSseFrame> {
@@ -417,18 +445,9 @@ impl GeminiStreamOut {
     }
 }
 
-fn encode_out_tool_part(tool: OpenGeminiOutTool) -> gemini::Part {
-    let args = serde_json::from_str::<Value>(&tool.arguments)
-        .ok()
-        .filter(Value::is_object)
-        .unwrap_or_else(|| {
-            if tool.arguments.trim().is_empty() {
-                json!({})
-            } else {
-                json!({ "input": tool.arguments })
-            }
-        });
-    gemini::Part {
+fn encode_out_tool_part(tool: OpenGeminiOutTool) -> Result<gemini::Part> {
+    let args = completed_object(&tool.arguments)?;
+    Ok(gemini::Part {
         thought_signature: tool.thought_signature,
         function_call: Some(gemini::FunctionCall {
             name: tool.name,
@@ -439,5 +458,5 @@ fn encode_out_tool_part(tool: OpenGeminiOutTool) -> gemini::Part {
             extra: Map::new(),
         }),
         ..gemini::Part::default()
-    }
+    })
 }

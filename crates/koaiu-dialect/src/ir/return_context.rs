@@ -3,13 +3,14 @@
 //! cross-dialect tool call ID sanitizers.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::Arc,
 };
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+use super::IrInputItem;
 use crate::error::{DialectError, Result};
 
 pub(crate) const CUSTOM_TOOL_INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"input":{"type":"string","description":"The raw input for this tool, passed through verbatim."}},"required":["input"]}"#;
@@ -18,6 +19,7 @@ pub(crate) const TOOL_SEARCH_PROXY_SCHEMA: &str = r#"{"type":"object","propertie
 const FALLBACK_TOOL_NAME_MAX_LEN: usize = 64;
 const ANTHROPIC_TOOL_ID_MAX_LEN: usize = 64;
 const CHAT_TOOL_ID_MAX_LEN: usize = 40;
+const MAX_REPLY_CALL_ID_BYTES: usize = 1024 * 1024;
 const TOOL_CALL_ITEM_ID_PREFIXES: &[&str] = &["fc_", "ctc_", "tsc_"];
 /// Only tools recorded in `anthropic_wrapped_tools` use this envelope.
 /// A client tool may also have an ordinary property with this name.
@@ -99,6 +101,65 @@ pub(crate) struct ReturnContext {
     // Both halves of a streaming projection can read identities. Share
     // populated tables without allocating anything for requests without tools.
     tools: Option<Arc<ToolState>>,
+    /// Calls and results in the history. Only recorded for a Gemini upstream.
+    call_ids: Option<Arc<HashSet<String>>>,
+}
+
+/// Gives the calls of one reply or history their IDs. Gemini can leave them
+/// out, but every other format needs them to tell calls apart.
+///
+/// The names follow from the calls alone, in the order in which they start, so
+/// a stream and a whole reply agree.
+#[derive(Debug, Default)]
+pub(crate) struct CallIds {
+    history: Option<Arc<HashSet<String>>>,
+    used: HashSet<String>,
+    next: usize,
+    /// What the IDs of a reply take up. A stream can go on without an end.
+    retained: usize,
+}
+
+impl CallIds {
+    /// IDs for a history in which `used` are taken, wherever they come.
+    pub(crate) fn besides(used: HashSet<String>) -> Self {
+        Self {
+            used,
+            ..Self::default()
+        }
+    }
+
+    /// The next free ID.
+    pub(crate) fn fresh(&mut self) -> String {
+        loop {
+            let id = format!("call_{}", self.next);
+            self.next += 1;
+            if self.take(&id) {
+                return id;
+            }
+        }
+    }
+
+    /// The ID for the next call of a reply, which is its own one. If it has
+    /// none, or another call has the same, it gets the next free ID.
+    pub(crate) fn assign(&mut self, own: String) -> Result<String> {
+        let id = if !own.is_empty() && self.take(&own) {
+            own
+        } else {
+            self.fresh()
+        };
+        self.retained += id.len() + size_of::<String>();
+        if self.retained > MAX_REPLY_CALL_ID_BYTES {
+            return Err(DialectError::UnexpectedShape(
+                "the call IDs of a reply exceeded the size limit",
+            ));
+        }
+        Ok(id)
+    }
+
+    fn take(&mut self, id: &str) -> bool {
+        let is_old = self.history.as_ref().is_some_and(|ids| ids.contains(id));
+        !is_old && self.used.insert(id.to_owned())
+    }
 }
 
 #[derive(Clone, Default)]
@@ -336,6 +397,26 @@ impl ReturnContext {
             local_stops: None,
             reasoning_text_limit,
             tools: None,
+            call_ids: None,
+        }
+    }
+
+    /// Remember the calls of a history, so that a reply does not repeat them.
+    pub(crate) fn record_call_ids(&mut self, history: &[IrInputItem]) {
+        let ids = history.iter().filter_map(|item| match item {
+            IrInputItem::ToolCall(call) => Some(call.call_id.clone()),
+            IrInputItem::ToolResult(result) => Some(result.call_id.clone()),
+            _ => None,
+        });
+        let ids: HashSet<_> = ids.collect();
+        self.call_ids = (!ids.is_empty()).then(|| Arc::new(ids));
+    }
+
+    /// IDs for the calls of the reply.
+    pub(crate) fn reply_call_ids(&self) -> CallIds {
+        CallIds {
+            history: self.call_ids.clone(),
+            ..CallIds::default()
         }
     }
 

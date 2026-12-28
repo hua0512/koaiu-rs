@@ -206,22 +206,11 @@ fn validate_output_objects(schema: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Lower Code Assist declarations when weaker validation is acceptable.
-/// Unsupported constraints may disappear. Enforce the original schema
-/// before executing any call. On error, discard the partially modified body.
-pub fn lower_antigravity_tools_permissive(body: &mut Value) -> Result<bool> {
-    lower_antigravity_tools_inner(body, true)
-}
-
 /// Convert tool parameters to the supported Code Assist schema subset.
 /// Returns [`DialectError::ToolSchema`] for conflicting parameter fields
 /// and assertions that would lose their meaning. On error, discard the
 /// partially modified body.
 pub fn lower_antigravity_tools(body: &mut Value) -> Result<bool> {
-    lower_antigravity_tools_inner(body, false)
-}
-
-fn lower_antigravity_tools_inner(body: &mut Value, permissive: bool) -> Result<bool> {
     let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) else {
         return Ok(false);
     };
@@ -249,12 +238,8 @@ fn lower_antigravity_tools_inner(body: &mut Value, permissive: bool) -> Result<b
             else {
                 continue;
             };
-            changed |= if permissive {
-                normalize_permissive(&mut schema)?
-            } else {
-                normalize(&mut schema)?
-            };
-            changed |= lower_antigravity_schema(&mut schema, true, permissive)?;
+            changed |= normalize(&mut schema)?;
+            changed |= lower_antigravity_schema(&mut schema, true)?;
             if !object_root(&schema) {
                 return Err(DialectError::ToolSchema(
                     "Code Assist function schemas must describe object arguments",
@@ -279,15 +264,12 @@ pub(crate) fn normalize_permissive(schema: &mut Value) -> Result<bool> {
     Ok(changed)
 }
 
-fn lower_antigravity_schema(schema: &mut Value, root: bool, permissive: bool) -> Result<bool> {
+fn lower_antigravity_schema(schema: &mut Value, root: bool) -> Result<bool> {
     let object = schema.as_object_mut().ok_or(DialectError::ToolSchema(
         "Code Assist schema nodes must be objects",
     ))?;
     let mut changed = strip_antigravity_metadata_keywords(object);
-    changed |= flatten_antigravity_all_of(object, permissive)?;
-    if permissive {
-        changed |= strip_permissive_antigravity_keywords(object);
-    }
+    changed |= flatten_antigravity_all_of(object)?;
     for (keyword, value) in object.iter_mut() {
         match keyword.as_str() {
             "properties" => {
@@ -297,11 +279,11 @@ fn lower_antigravity_schema(schema: &mut Value, root: bool, permissive: bool) ->
                     ));
                 };
                 for child in properties.values_mut() {
-                    changed |= lower_antigravity_schema(child, false, permissive)?;
+                    changed |= lower_antigravity_schema(child, false)?;
                 }
             }
             "items" => {
-                changed |= lower_antigravity_schema(value, false, permissive)?;
+                changed |= lower_antigravity_schema(value, false)?;
             }
             "type" | "description" | "required" | "enum" | "title" => {}
             _ => {
@@ -377,32 +359,16 @@ fn strip_antigravity_metadata_keywords(object: &mut Map<String, Value>) -> bool 
     changed
 }
 
-fn strip_permissive_antigravity_keywords(object: &mut Map<String, Value>) -> bool {
-    let strip_keys: Vec<String> = object
-        .keys()
-        .filter(|keyword| !is_antigravity_expressible_keyword(keyword))
-        .cloned()
-        .collect();
-    let changed = !strip_keys.is_empty();
-    for key in strip_keys {
-        object.remove(&key);
-    }
-    changed
-}
-
-fn flatten_antigravity_all_of(object: &mut Map<String, Value>, permissive: bool) -> Result<bool> {
+fn flatten_antigravity_all_of(object: &mut Map<String, Value>) -> Result<bool> {
     let Some(all_of) = object.remove("allOf") else {
         return Ok(false);
     };
     let Value::Array(branches) = all_of else {
-        if permissive {
-            return Ok(true);
-        }
         return Err(DialectError::ToolSchema(
             "Code Assist allOf must be an array of schemas",
         ));
     };
-    if !permissive && branches.is_empty() {
+    if branches.is_empty() {
         return Err(DialectError::ToolSchema(
             "Code Assist allOf must contain schemas",
         ));
@@ -419,9 +385,6 @@ fn flatten_antigravity_all_of(object: &mut Map<String, Value>, permissive: bool)
         ))?;
         for item in names {
             let Some(name) = item.as_str() else {
-                if permissive {
-                    continue;
-                }
                 return Err(DialectError::ToolSchema(
                     "required must be an array of property names",
                 ));
@@ -441,18 +404,13 @@ fn flatten_antigravity_all_of(object: &mut Map<String, Value>, permissive: bool)
 
     for mut branch in branches {
         let Some(branch_obj) = branch.as_object_mut() else {
-            if permissive {
-                continue;
-            }
             return Err(DialectError::ToolSchema(
                 "Code Assist allOf branches must be schema objects",
             ));
         };
         strip_antigravity_metadata_keywords(branch_obj);
-        flatten_antigravity_all_of(branch_obj, permissive)?;
-        if permissive {
-            strip_permissive_antigravity_keywords(branch_obj);
-        } else if branch_obj
+        flatten_antigravity_all_of(branch_obj)?;
+        if branch_obj
             .keys()
             .any(|keyword| !is_antigravity_expressible_keyword(keyword))
         {
@@ -495,9 +453,6 @@ fn flatten_antigravity_all_of(object: &mut Map<String, Value>, permissive: bool)
             ))?;
             for item in names {
                 let Some(name) = item.as_str() else {
-                    if permissive {
-                        continue;
-                    }
                     return Err(DialectError::ToolSchema(
                         "required must be an array of property names",
                     ));
@@ -511,7 +466,7 @@ fn flatten_antigravity_all_of(object: &mut Map<String, Value>, permissive: bool)
             && !branch_items.is_null()
         {
             saw_array_branch = true;
-            merge_antigravity_items(object, branch_items, permissive)?;
+            merge_antigravity_items(object, branch_items)?;
         }
         if let Some(branch_enum) = branch_obj.remove("enum") {
             merge_antigravity_enum(object, branch_enum)?;
@@ -617,15 +572,8 @@ fn merge_antigravity_type(object: &mut Map<String, Value>, branch_type: &Value) 
     Ok(())
 }
 
-fn merge_antigravity_items(
-    object: &mut Map<String, Value>,
-    branch_items: Value,
-    permissive: bool,
-) -> Result<()> {
+fn merge_antigravity_items(object: &mut Map<String, Value>, branch_items: Value) -> Result<()> {
     if !branch_items.is_object() {
-        if permissive {
-            return Ok(());
-        }
         return Err(DialectError::ToolSchema(
             "Code Assist schema type or array items cannot be preserved",
         ));
@@ -640,9 +588,6 @@ fn merge_antigravity_items(
             } else {
                 parent_items.insert("allOf".to_owned(), Value::Array(vec![branch_items]));
             }
-        }
-        Some(_) if permissive => {
-            object.insert("items".to_owned(), branch_items);
         }
         Some(_) => {
             return Err(DialectError::ToolSchema(

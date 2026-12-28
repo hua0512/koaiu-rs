@@ -1,0 +1,821 @@
+//! Conversion facts: effective request, omissions, stream outcome and errors.
+use bytes::Bytes;
+use koaiu_dialect::{
+    Dialect, DialectError, DialectPair, RequestOptions, ResponseOptions,
+    diagnostics::{ConversionCode, Omission},
+    translate::{
+        ChunkOutput, ConversionOutcome, RequestInput, SourceOutcome, SseChunkTranslator,
+        TranslatedRequestBody,
+    },
+};
+use serde_json::{Value, json};
+
+const CHAT: Dialect = Dialect::OpenAiChatCompletions;
+const RESPONSES: Dialect = Dialect::OpenAiResponses;
+const MESSAGES: Dialect = Dialect::AnthropicMessages;
+const GEMINI: Dialect = Dialect::GeminiGenerateContent;
+const TEXT: [Dialect; 4] = [CHAT, RESPONSES, MESSAGES, GEMINI];
+
+fn pair(client: Dialect, upstream: Dialect) -> DialectPair {
+    DialectPair { client, upstream }
+}
+
+fn cross_pairs() -> impl Iterator<Item = DialectPair> {
+    TEXT.into_iter()
+        .flat_map(|client| TEXT.map(|upstream| pair(client, upstream)))
+        .filter(|pair| pair.client != pair.upstream)
+}
+
+/// A minimal request without a model.
+fn request(client: Dialect) -> Value {
+    match client {
+        CHAT => json!({"messages":[{"role":"user","content":"hi"}]}),
+        RESPONSES => json!({"input":"hi"}),
+        MESSAGES => json!({"max_tokens":64, "messages":[{"role":"user","content":"hi"}]}),
+        _ => json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}]}),
+    }
+}
+
+fn with(client: Dialect, controls: Value) -> Bytes {
+    let mut body = request(client);
+    let target = body.as_object_mut().unwrap();
+    if client != GEMINI {
+        target.insert("model".into(), "weather".into());
+    }
+    target.extend(controls.as_object().unwrap().clone());
+    Bytes::from(body.to_string())
+}
+
+fn named() -> RequestOptions {
+    RequestOptions::default().with_model("weather")
+}
+
+fn omitted(client: Dialect, upstream: Dialect, controls: Value) -> (Vec<&'static str>, usize) {
+    let sent = pair(client, upstream)
+        .request_with_options(&with(client, controls), &named())
+        .unwrap();
+    let mut unrecognized = 0;
+    let paths = sent
+        .omissions()
+        .unwrap()
+        .iter()
+        .filter_map(|omission| match omission {
+            Omission::Control(path) => Some(*path),
+            Omission::Unrecognized(count) => {
+                unrecognized += count;
+                None
+            }
+            _ => unreachable!("unexpected omission"),
+        })
+        .collect();
+    (paths, unrecognized)
+}
+
+#[test]
+fn omissions_name_each_control_the_upstream_does_not_carry() {
+    let chat = json!({
+        "temperature":0.5, "top_p":0.9, "presence_penalty":0.1, "frequency_penalty":0.2,
+        "top_k":4, "seed":7, "logit_bias":{"1":1}, "logprobs":true, "top_logprobs":2,
+        "verbosity":"low", "user":"u", "store":false, "service_tier":"flex",
+        "prompt_cache_key":"k", "reasoning_effort":"low", "metadata":{"a":"b"},
+        "vendor_private_name":1
+    });
+    let sampling = ["/presence_penalty", "/frequency_penalty", "/top_k"];
+    let openai = [
+        "/logprobs",
+        "/top_logprobs",
+        "/verbosity",
+        "/user",
+        "/store",
+        "/prompt_cache_key",
+    ];
+    let (paths, unrecognized) = omitted(CHAT, RESPONSES, chat.clone());
+    assert_eq!(paths, [&sampling[..], &["/seed", "/logit_bias"]].concat());
+    assert_eq!(unrecognized, 0, "Responses forwards unknown Chat fields");
+
+    let (paths, unrecognized) = omitted(CHAT, MESSAGES, chat.clone());
+    for path in ["/service_tier", "/metadata", "/seed", "/logit_bias"]
+        .iter()
+        .chain(&sampling[..2])
+        .chain(&openai)
+    {
+        assert!(paths.contains(path), "{path} missing from {paths:?}");
+    }
+    assert_eq!(unrecognized, 1);
+
+    let (paths, unrecognized) = omitted(CHAT, GEMINI, chat);
+    for path in ["/service_tier", "/metadata", "/seed", "/logit_bias"]
+        .iter()
+        .chain(&openai)
+    {
+        assert!(paths.contains(path), "{path} missing from {paths:?}");
+    }
+    for path in ["/temperature", "/top_p", "/reasoning_effort"]
+        .iter()
+        .chain(&sampling[..2])
+    {
+        assert!(!paths.contains(path), "{path} is carried");
+    }
+    assert_eq!(unrecognized, 1);
+
+    let responses = json!({
+        "temperature":0.5, "store":true, "background":true, "truncation":"auto",
+        "text":{"verbosity":"low"}, "include":["reasoning.encrypted_content"],
+        "metadata":{"a":"b"}, "user":"u", "service_tier":"auto", "vendor":1
+    });
+    assert_eq!(
+        omitted(RESPONSES, CHAT, responses.clone()),
+        (vec!["/store", "/background", "/truncation", "/include"], 0)
+    );
+    let everything = vec![
+        "/store",
+        "/metadata",
+        "/background",
+        "/truncation",
+        "/text/verbosity",
+        "/include",
+        "/user",
+    ];
+    for upstream in [MESSAGES, GEMINI] {
+        assert_eq!(
+            omitted(RESPONSES, upstream, responses.clone()),
+            (everything.clone(), 1)
+        );
+    }
+
+    let messages = json!({
+        "temperature":0.5, "top_k":5, "service_tier":"standard_only",
+        "metadata":{"user_id":"u"}, "cache_control":{"type":"ephemeral"}, "beta_field":1
+    });
+    for upstream in [CHAT, RESPONSES] {
+        assert_eq!(
+            omitted(MESSAGES, upstream, messages.clone()),
+            (vec!["/top_k", "/cache_control"], 1)
+        );
+    }
+    assert_eq!(
+        omitted(MESSAGES, GEMINI, messages),
+        (vec!["/metadata", "/service_tier", "/cache_control"], 1)
+    );
+
+    let gemini = json!({"labels":{"team":"sky"}, "generationConfig":{
+        "temperature":0.5, "topK":5, "seed":7, "presencePenalty":0.5,
+        "responseModalities":["TEXT"], "newOption":1
+    }});
+    assert_eq!(
+        omitted(GEMINI, CHAT, gemini.clone()),
+        (
+            vec![
+                "/labels",
+                "/generationConfig/topK",
+                "/generationConfig/seed"
+            ],
+            1
+        )
+    );
+    assert_eq!(
+        omitted(GEMINI, MESSAGES, gemini.clone()),
+        (
+            vec![
+                "/labels",
+                "/generationConfig/seed",
+                "/generationConfig/presencePenalty"
+            ],
+            1
+        )
+    );
+    assert_eq!(
+        omitted(GEMINI, RESPONSES, gemini).0,
+        [
+            "/labels",
+            "/generationConfig/topK",
+            "/generationConfig/seed",
+            "/generationConfig/presencePenalty"
+        ]
+    );
+}
+
+#[test]
+fn omissions_follow_model_policy_and_partial_loss() {
+    // The same format accepts a temperature for one model but not the other.
+    for (model, carried) in [("weather", true), ("claude-opus-4-7", false)] {
+        let body = with(CHAT, json!({"model":model, "temperature":0.5}));
+        let sent = pair(CHAT, MESSAGES).request(&body).unwrap();
+        let outbound: Value = serde_json::from_slice(sent.body()).unwrap();
+        assert_eq!(outbound.get("temperature").is_some(), carried, "{model}");
+        let dropped = Omission::Control("/temperature");
+        assert_eq!(sent.omissions().unwrap().contains(&dropped), !carried);
+    }
+    // One of two entries survives, which is still a loss.
+    assert_eq!(
+        omitted(CHAT, RESPONSES, json!({"metadata":{"a":"b","n":1}})).0,
+        ["/metadata"]
+    );
+    // Defaults spelled out by the client are not losses.
+    let defaults = json!({"presence_penalty":0, "n":1, "logprobs":false, "seed":null,
+        "service_tier":"auto", "response_format":{"type":"text"}});
+    for upstream in [RESPONSES, MESSAGES, GEMINI] {
+        assert_eq!(
+            omitted(CHAT, upstream, defaults.clone()),
+            (vec![], 0),
+            "{upstream:?}"
+        );
+    }
+}
+
+#[test]
+fn cross_format_requests_need_a_model_and_overrides_win() {
+    for pair in cross_pairs() {
+        let bare = Bytes::from(request(pair.client).to_string());
+        let Err(DialectError::SemanticLoss(diagnostic)) = pair.request(&bare) else {
+            panic!("{pair:?} accepted a request without a model");
+        };
+        assert_eq!(diagnostic.code, ConversionCode::InvalidRequest);
+        assert_eq!(diagnostic.path, "/model");
+
+        let sent = pair.request_with_options(&bare, &named()).unwrap();
+        assert_eq!(sent.model(), Some("weather"));
+        let expected = (pair.client != GEMINI).then_some(false);
+        assert_eq!(sent.is_streaming(), expected, "{pair:?}");
+
+        let options = named().with_streaming(true);
+        let body = with(pair.client, json!({"model":"original"}));
+        let sent = pair.request_with_options(&body, &options).unwrap();
+        assert_eq!(sent.model(), Some("weather"));
+        assert_eq!(sent.is_streaming(), Some(true));
+        let outbound: Value = serde_json::from_slice(sent.body()).unwrap();
+        if pair.upstream != GEMINI {
+            assert_eq!(outbound["model"], "weather");
+        }
+    }
+}
+
+#[test]
+fn native_requests_stay_uninspected() {
+    for dialect in TEXT {
+        let native = pair(dialect, dialect);
+        let bare = Bytes::from(request(dialect).to_string());
+        let sent = native.request_with_options(&bare, &named()).unwrap();
+        assert_eq!(sent.body().as_ptr(), bare.as_ptr());
+        assert_eq!(
+            (sent.model(), sent.is_streaming(), sent.omissions()),
+            (None, None, None)
+        );
+        // A same-format body does not even have to be JSON.
+        let opaque = Bytes::from_static(b"not json");
+        let sent = native
+            .request_value(RequestInput::Wire(&opaque), &named())
+            .unwrap();
+        assert!(matches!(sent.body(), TranslatedRequestBody::Wire(b) if *b == opaque));
+        assert!(sent.omissions().is_none());
+    }
+    let empty = pair(CHAT, MESSAGES).request(&Bytes::new()).unwrap();
+    assert!(empty.body().is_empty() && empty.omissions().is_none());
+}
+
+/// Stream frames that open a reply and deliver text, without a terminal.
+fn opening(upstream: Dialect) -> Vec<Value> {
+    match upstream {
+        CHAT => vec![json!({"id":"a","model":"m","choices":[
+            {"index":0,"delta":{"role":"assistant","content":"sun"},"finish_reason":null}]})],
+        RESPONSES => vec![
+            json!({"type":"response.created","response":{"id":"a","model":"m","status":"in_progress"}}),
+            json!({"type":"response.output_item.added","output_index":0,
+                "item":{"type":"message","id":"i","role":"assistant","content":[]}}),
+            json!({"type":"response.output_text.delta","item_id":"i","output_index":0,
+                "content_index":0,"delta":"sun"}),
+        ],
+        MESSAGES => vec![
+            json!({"type":"message_start","message":{"id":"a","model":"m",
+                "usage":{"input_tokens":1,"output_tokens":0}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"sun"}}),
+        ],
+        _ => vec![json!({"responseId":"a","modelVersion":"m","candidates":[
+            {"index":0,"content":{"role":"model","parts":[{"text":"sun"}]}}]})],
+    }
+}
+
+fn completion(upstream: Dialect) -> Vec<Value> {
+    match upstream {
+        CHAT => vec![
+            json!({"id":"a","model":"m","choices":[
+                {"index":0,"delta":{},"finish_reason":"stop"}]}),
+            Value::Null,
+        ],
+        RESPONSES => vec![
+            json!({"type":"response.completed","response":{"id":"a","model":"m",
+                "status":"completed","output":[{"type":"message","id":"i","role":"assistant",
+                    "content":[{"type":"output_text","text":"sun"}]}],
+                "usage":{"input_tokens":1,"output_tokens":1}}}),
+        ],
+        MESSAGES => vec![
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},
+                "usage":{"output_tokens":1}}),
+            json!({"type":"message_stop"}),
+        ],
+        _ => vec![json!({"responseId":"a","candidates":[
+            {"index":0,"content":{"role":"model","parts":[]},"finishReason":"STOP"}]})],
+    }
+}
+
+fn failure(upstream: Dialect) -> Vec<Value> {
+    vec![match upstream {
+        CHAT => json!({"error":{"message":"down","type":"server_error","code":"busy"}}),
+        RESPONSES => json!({"type":"error","code":"busy","message":"down"}),
+        MESSAGES => json!({"type":"error","error":{"type":"overloaded_error","message":"down"}}),
+        _ => json!({"error":{"code":503,"message":"down","status":"UNAVAILABLE"}}),
+    }]
+}
+
+fn frames(parts: &[Vec<Value>]) -> Vec<u8> {
+    let mut wire = String::new();
+    for data in parts.iter().flatten() {
+        if data.is_null() {
+            wire.push_str("data: [DONE]\n\n");
+            continue;
+        }
+        if let Some(kind) = data["type"].as_str() {
+            wire.push_str(&format!("event: {kind}\n"));
+        }
+        wire.push_str(&format!("data: {data}\n\n"));
+    }
+    wire.into_bytes()
+}
+
+fn chunks(pair: DialectPair) -> SseChunkTranslator {
+    let body = Bytes::from(request(pair.client).to_string());
+    let sent = pair.request_with_options(&body, &named()).unwrap();
+    // Without this, replies carry the current second and two runs can differ.
+    let options = ResponseOptions::default().with_created_at(1);
+    sent.into_parts().1.with_options(options).chunks()
+}
+
+/// Deliver the wire in `width` byte pieces. Returns the output and last call.
+fn run(pair: DialectPair, wire: &[u8], width: usize) -> (Vec<u8>, ChunkOutput) {
+    let mut translator = chunks(pair);
+    let mut out = Vec::new();
+    for piece in wire.chunks(width) {
+        let step = translator.push(Bytes::copy_from_slice(piece));
+        out.extend_from_slice(&step.bytes);
+        if step.error.is_some() {
+            let after = translator.finish();
+            assert!(after.bytes.is_empty() && after.error.is_none());
+            assert_eq!(after.outcome, step.outcome, "a failure is final");
+            return (out, step);
+        }
+    }
+    let end = translator.finish();
+    out.extend_from_slice(&end.bytes);
+    let again = translator.finish();
+    assert!(again.bytes.is_empty() && again.error.is_none());
+    assert_eq!(again.outcome, end.outcome);
+    (out, end)
+}
+
+#[test]
+fn outcomes_separate_completion_truncation_and_provider_failure() {
+    for client in TEXT {
+        for upstream in TEXT {
+            let pair = pair(client, upstream);
+            let uninspected = client == upstream && matches!(client, MESSAGES | GEMINI);
+            let start = opening(upstream);
+            for (tail, source) in [
+                (completion(upstream), SourceOutcome::Completed),
+                (failure(upstream), SourceOutcome::Failed),
+                (vec![], SourceOutcome::Truncated),
+            ] {
+                let wire = frames(&[start.clone(), tail]);
+                let (whole, end) = run(pair, &wire, wire.len());
+                let context = format!("{pair:?} {source:?}: {:?}", end.error);
+                let expected = if uninspected {
+                    SourceOutcome::Unverified
+                } else {
+                    source
+                };
+                assert_eq!(end.outcome.source, expected, "{context}");
+                assert_eq!(
+                    end.outcome.succeeded(),
+                    expected == SourceOutcome::Completed,
+                    "{context}"
+                );
+                // The typed result never contradicts the existing error field.
+                assert_eq!(
+                    end.error.is_some(),
+                    end.outcome.conversion == ConversionOutcome::Failed,
+                    "{context}"
+                );
+                assert!(
+                    String::from_utf8_lossy(&whole).contains("sun"),
+                    "the valid prefix is delivered: {context}"
+                );
+                let (split, end) = run(pair, &wire, 1);
+                assert_eq!(split, whole, "{context}");
+                assert_eq!(end.outcome.source, expected, "{context}");
+            }
+        }
+    }
+}
+
+/// A host can try several upstreams with the same bytes. Whatever happened to
+/// one attempt, the next one is what a first attempt would be.
+#[test]
+fn attempts_do_not_affect_each_other() {
+    let attempt = |client, body: &Bytes, upstream, tail: Vec<Value>| {
+        let sent = pair(client, upstream).request_with_options(body, &named());
+        let (outbound, reply) = sent.unwrap().into_parts();
+        let options = ResponseOptions::default().with_created_at(1);
+        let mut chunks = reply.with_options(options).chunks();
+        let mut out = chunks
+            .push(frames(&[opening(upstream), tail]).into())
+            .bytes
+            .to_vec();
+        let end = chunks.finish();
+        out.extend_from_slice(&end.bytes);
+        (outbound, out, end.outcome)
+    };
+    for client in TEXT {
+        let tool = json!({"name":"read","parameters":{"type":"object","properties":{}}});
+        let tools = match client {
+            CHAT => json!([{"type":"function","function":tool}]),
+            RESPONSES => json!([{"type":"custom","name":"patch"},
+                {"type":"namespace","name":"files","tools":[{"type":"function","name":"read",
+                    "parameters":{"type":"object","properties":{}}}]}]),
+            MESSAGES => json!([{"name":"read","input_schema":{"type":"object"}}]),
+            _ => json!([{"functionDeclarations":[tool]}]),
+        };
+        let body = with(client, json!({"tools":tools}));
+        let first = TEXT.map(|upstream| attempt(client, &body, upstream, completion(upstream)));
+        for before in TEXT {
+            for tail in [completion(before), failure(before), vec![]] {
+                for (upstream, expected) in TEXT.into_iter().zip(&first) {
+                    attempt(client, &body, before, tail.clone());
+                    let again = attempt(client, &body, upstream, completion(upstream));
+                    assert_eq!(again, *expected, "{client:?} {before:?} {upstream:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_provider_failure_can_also_fail_conversion() {
+    let wire = frames(&[opening(RESPONSES), failure(RESPONSES)]);
+    let (_, end) = run(pair(CHAT, RESPONSES), &wire, wire.len());
+    assert!(end.error.is_some());
+    assert_eq!(end.outcome.source, SourceOutcome::Failed);
+    assert_eq!(end.outcome.conversion, ConversionOutcome::Failed);
+}
+
+#[test]
+fn a_conversion_failure_keeps_the_prefix_and_claims_no_completion() {
+    let mut wire = frames(&[opening(MESSAGES)]);
+    wire.extend_from_slice(b"data: {broken\n\n");
+    let (out, end) = run(pair(RESPONSES, MESSAGES), &wire, wire.len());
+    assert!(String::from_utf8_lossy(&out).contains("sun"));
+    assert!(matches!(end.error, Some(DialectError::InvalidJson(_))));
+    assert_eq!(end.outcome.source, SourceOutcome::Pending);
+    assert_eq!(end.outcome.conversion, ConversionOutcome::Failed);
+}
+
+#[test]
+fn a_failure_the_provider_did_not_report_belongs_to_conversion() {
+    // The provider finished normally without any output. The translator tells
+    // the client that the response failed.
+    let wire = frames(&[vec![json!({"responseId":"a","candidates":[
+        {"index":0,"content":{"role":"model","parts":[]},"finishReason":"STOP"}]})]]);
+    let (out, end) = run(pair(MESSAGES, GEMINI), &wire, wire.len());
+    assert!(String::from_utf8_lossy(&out).contains("event: error"));
+    assert!(end.error.is_none());
+    assert_eq!(end.outcome.source, SourceOutcome::Completed);
+    assert_eq!(end.outcome.conversion, ConversionOutcome::Failed);
+}
+
+#[test]
+fn chat_can_complete_at_eof_without_done() {
+    let mut tail = completion(CHAT);
+    tail.pop();
+    let wire = frames(&[opening(CHAT), tail]);
+    for client in TEXT {
+        let mut translator = chunks(pair(client, CHAT));
+        let step = translator.push(Bytes::from(wire.clone()));
+        assert_eq!(step.outcome.source, SourceOutcome::Pending, "{client:?}");
+        let end = translator.finish();
+        assert!(end.outcome.succeeded(), "{client:?}");
+    }
+}
+
+/// Eight blocks make an accidental pass of an unordered close very unlikely.
+#[test]
+fn a_search_result_closes_open_messages_blocks_in_order() {
+    let mut events = vec![
+        json!({"type":"response.created","response":{"id":"a","model":"m","status":"in_progress"}}),
+    ];
+    for slot in 0..8 {
+        let id = format!("i{slot}");
+        events.push(
+            json!({"type":"response.output_item.added","output_index":slot,
+            "item":{"type":"message","id":id,"role":"assistant","content":[]}}),
+        );
+        events.push(json!({"type":"response.output_text.delta","item_id":id,
+            "output_index":slot,"content_index":0,"delta":"sun"}));
+    }
+    let search = json!({"type":"web_search_call","id":"s","status":"completed",
+        "action":{"type":"search","query":"rain"}});
+    for step in ["added", "done"] {
+        events.push(json!({"type":format!("response.output_item.{step}"),
+            "output_index":8,"item":search}));
+    }
+    let (out, _) = run(pair(MESSAGES, RESPONSES), &frames(&[events]), usize::MAX);
+    let closed: Vec<u64> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str::<Value>(data).unwrap())
+        .filter(|event| event["type"] == "content_block_stop")
+        .map(|event| event["index"].as_u64().unwrap())
+        .collect();
+    // The search adds blocks 8 and 9 after the text blocks close.
+    assert_eq!(closed, (0..10).collect::<Vec<_>>());
+}
+
+/// The Messages blocks a client assembles from `out`, with each block's
+/// joined argument, text or thinking deltas. Checks block framing on the way.
+fn blocks(out: &[u8]) -> Vec<(Value, String)> {
+    let mut blocks: Vec<(Value, String, bool)> = Vec::new();
+    for data in std::str::from_utf8(out)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+    {
+        let event: Value = serde_json::from_str(data).unwrap();
+        let index = event["index"].as_u64().map(|index| index as usize);
+        match event["type"].as_str().unwrap() {
+            "content_block_start" => {
+                assert_eq!(index, Some(blocks.len()), "blocks start in order");
+                blocks.push((event["content_block"].clone(), String::new(), true));
+            }
+            "content_block_delta" => {
+                let (_, content, open) = &mut blocks[index.unwrap()];
+                assert!(*open, "delta after stop: {event}");
+                for field in ["partial_json", "text", "thinking", "signature"] {
+                    content.push_str(event["delta"][field].as_str().unwrap_or_default());
+                }
+            }
+            "content_block_stop" => {
+                let open = &mut blocks[index.unwrap()].2;
+                assert!(std::mem::take(open), "stopped twice: {event}");
+            }
+            _ => {}
+        }
+    }
+    assert!(blocks.iter().all(|(_, _, open)| !open), "every block stops");
+    blocks
+        .into_iter()
+        .map(|(b, content, _)| (b, content))
+        .collect()
+}
+
+fn item(step: &str, slot: usize, item: Value) -> Value {
+    json!({"type":format!("response.output_item.{step}"), "output_index":slot, "item":item})
+}
+
+fn searched(slot: usize) -> [Value; 2] {
+    let search = json!({"type":"web_search_call","id":"s","status":"completed",
+        "action":{"type":"search","query":"rain"}});
+    ["added", "done"].map(|step| item(step, slot, search.clone()))
+}
+
+/// Two calls stream in turn. The search result lands after `split` deltas.
+fn calls_around_search(names: [&str; 2], arguments: [&str; 2], split: usize) -> Vec<Value> {
+    let call = |slot: usize, arguments: &str| {
+        json!({"type":"function_call","id":format!("f{slot}"),"call_id":format!("c{slot}"),
+            "name":names[slot],"arguments":arguments})
+    };
+    let mut events = vec![
+        json!({"type":"response.created","response":{"id":"a","model":"m","status":"in_progress"}}),
+        item("added", 0, call(0, "")),
+        item("added", 1, call(1, "")),
+    ];
+    let mut rest = arguments.map(|text| text.chars().collect::<Vec<_>>());
+    let mut sent = 0;
+    while rest.iter().any(|chars| !chars.is_empty()) {
+        for (slot, chars) in rest.iter_mut().enumerate() {
+            let delta: String = chars.drain(..chars.len().min(3)).collect();
+            if sent == split {
+                events.extend(searched(2));
+            }
+            sent += 1;
+            events.push(json!({"type":"response.function_call_arguments.delta",
+                "output_index":slot,"delta":delta}));
+        }
+    }
+    if split >= sent {
+        events.extend(searched(2));
+    }
+    // The calls close in reverse order.
+    for slot in [1, 0] {
+        events.push(item("done", slot, call(slot, arguments[slot])));
+    }
+    events.push(json!({"type":"response.completed",
+        "response":{"id":"a","model":"m","status":"completed"}}));
+    events
+}
+
+#[test]
+fn a_search_result_keeps_the_arguments_of_calls_in_flight() {
+    let arguments = [r#"{"city":"Zürich","days":2}"#, r#"{"path":"a.txt"}"#];
+    for names in [["weather", "tides"], ["weather", "Read"], ["Read", "Read"]] {
+        for split in 0..=20 {
+            let wire = frames(&[calls_around_search(names, arguments, split)]);
+            for width in [1, 7, usize::MAX] {
+                let (out, end) = run(pair(MESSAGES, RESPONSES), &wire, width);
+                assert!(end.error.is_none() && end.outcome.succeeded());
+                let blocks = blocks(&out);
+                assert_eq!(blocks.len(), 4, "two calls, the search and its result");
+                for slot in 0..2 {
+                    let (block, sent) = &blocks[slot];
+                    assert_eq!(block["id"], format!("c{slot}"));
+                    assert_eq!(block["name"], names[slot]);
+                    assert_eq!(sent, arguments[slot], "{names:?} split {split}");
+                }
+                assert_eq!(blocks[2].0["type"], "server_tool_use");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_search_result_keeps_reasoning_linked_to_its_signature() {
+    let thought = |encrypted: Value| {
+        json!({"type":"reasoning","id":"r","summary":[],
+        "encrypted_content":encrypted})
+    };
+    let delta = |text: &str| {
+        json!({"type":"response.reasoning_summary_text.delta",
+        "output_index":0,"summary_index":0,"delta":text})
+    };
+    let mut events = vec![
+        json!({"type":"response.created","response":{"id":"a","model":"m","status":"in_progress"}}),
+        item("added", 0, thought(Value::Null)),
+        delta("cloudy "),
+    ];
+    events.extend(searched(1));
+    events.push(delta("later"));
+    events.push(item("done", 0, thought(json!("sealed"))));
+    let (out, _) = run(pair(MESSAGES, RESPONSES), &frames(&[events]), usize::MAX);
+    let blocks = blocks(&out);
+    assert_eq!(blocks.len(), 3);
+    assert_eq!(blocks[0].0["type"], "thinking");
+    assert_eq!(blocks[0].1, "cloudy latersealed");
+}
+
+/// `Read` arguments are held back to repair one known mistake. That must not
+/// hide input that cannot be repaired.
+#[test]
+fn an_unfinished_read_call_shows_what_arrived() {
+    let partial = r#"{"path":"a.t"#;
+    for name in ["Read", "weather"] {
+        for (terminal, reason) in [
+            (Some("response.incomplete"), Some("max_tokens")),
+            (None, None),
+        ] {
+            let call = json!({"type":"function_call","id":"f","call_id":"c","name":name,
+                "arguments":""});
+            let mut events = vec![
+                json!({"type":"response.created",
+                    "response":{"id":"a","model":"m","status":"in_progress"}}),
+                item("added", 0, call),
+                json!({"type":"response.function_call_arguments.delta",
+                    "output_index":0,"delta":partial}),
+            ];
+            events.extend(searched(1));
+            events.extend(terminal.map(|kind| {
+                json!({"type":kind, "response":{"id":"a","model":"m","status":"incomplete",
+                    "incomplete_details":{"reason":"max_output_tokens"}}})
+            }));
+            let (out, end) = run(pair(MESSAGES, RESPONSES), &frames(&[events]), usize::MAX);
+            let text = String::from_utf8(out.clone()).unwrap();
+            match reason {
+                Some(reason) => {
+                    assert_eq!(end.outcome.source, SourceOutcome::Completed);
+                    assert!(text.contains(&format!("\"stop_reason\":\"{reason}\"")));
+                    assert_eq!(blocks(&out)[0].1, partial, "{name}");
+                }
+                None => {
+                    assert_eq!(end.outcome.source, SourceOutcome::Truncated);
+                    assert!(text.contains("event: error") && !text.contains("message_stop"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn error_text_inside_a_delta_is_not_a_provider_failure() {
+    for upstream in [CHAT, RESPONSES] {
+        let mut start = opening(upstream);
+        let last = start.last_mut().unwrap();
+        let text = r#""error": {"code":"quoted"}"#;
+        if upstream == CHAT {
+            last["choices"][0]["delta"]["content"] = text.into();
+            last["error"] = Value::Null;
+        } else {
+            last["delta"] = "error".into();
+        }
+        let wire = frames(&[start, completion(upstream)]);
+        let (out, end) = run(pair(upstream, upstream), &wire, wire.len());
+        assert!(end.outcome.succeeded(), "{upstream:?}");
+        if upstream == CHAT {
+            assert_eq!(out, wire);
+        }
+    }
+}
+
+fn error_body(upstream: Dialect) -> Value {
+    match upstream {
+        MESSAGES => {
+            json!({"type":"error","error":{"type":"rate_limit_error","message":"slow down"}})
+        }
+        GEMINI => json!({"error":{"code":429,"message":"slow down","status":"RESOURCE_EXHAUSTED"}}),
+        _ => json!({"error":{"message":"slow down","type":"rate_limit_error","param":"input",
+            "code":"rate_limit_exceeded"}}),
+    }
+}
+
+fn convert_error(pair: DialectPair, status: u16, body: impl Into<Bytes>) -> Value {
+    let request = Bytes::from(request(pair.client).to_string());
+    let sent = pair.request_with_options(&request, &named()).unwrap();
+    serde_json::from_slice(&sent.into_parts().1.error(status, body.into())).unwrap()
+}
+
+#[test]
+fn upstream_errors_use_the_client_envelope_for_every_pair() {
+    for pair in cross_pairs() {
+        let error = convert_error(pair, 429, error_body(pair.upstream).to_string());
+        let expected = match (pair.client, pair.upstream) {
+            (MESSAGES, _) => error_body(MESSAGES),
+            (GEMINI, _) => error_body(GEMINI),
+            (_, CHAT | RESPONSES) => error_body(CHAT),
+            (_, MESSAGES) => json!({"error":{"message":"slow down","type":"rate_limit_error",
+                "param":null,"code":"rate_limit_error"}}),
+            _ => json!({"error":{"message":"slow down","type":"rate_limit_error",
+                "param":null,"code":"RESOURCE_EXHAUSTED"}}),
+        };
+        assert_eq!(error, expected, "{pair:?}");
+    }
+}
+
+#[test]
+fn upstream_errors_survive_unreadable_bodies_and_classify_by_status() {
+    for pair in cross_pairs() {
+        for body in ["", "<html>secret-host</html>", "[]", "null", r#"{"ok":1}"#] {
+            let error = convert_error(pair, 502, body);
+            let message = error["error"]["message"].as_str().unwrap();
+            assert!(message.contains("HTTP 502"), "{pair:?} {body}");
+            assert!(!message.contains("secret-host"));
+        }
+    }
+    let kind = |status, code: &str| {
+        let body = json!({"error":{"message":"m","type":"x","code":code}}).to_string();
+        convert_error(pair(MESSAGES, CHAT), status, body)["error"]["type"].clone()
+    };
+    for (status, code, expected) in [
+        (400, "context_length_exceeded", "invalid_request_error"),
+        (401, "invalid_api_key", "authentication_error"),
+        (402, "x", "billing_error"),
+        (403, "x", "permission_error"),
+        (404, "model_not_found", "not_found_error"),
+        (413, "x", "request_too_large"),
+        (429, "rate_limit_exceeded", "rate_limit_error"),
+        (429, "insufficient_quota", "billing_error"),
+        (429, "project_spend_limit_exceeded", "billing_error"),
+        (500, "x", "api_error"),
+        (503, "server_is_overloaded", "overloaded_error"),
+        (504, "x", "timeout_error"),
+        (200, "rate_limit_exceeded", "rate_limit_error"),
+    ] {
+        assert_eq!(kind(status, code), expected, "{status} {code}");
+    }
+
+    // GenerateContent streams without SSE framing wrap the error in an array.
+    let wrapped = json!([error_body(GEMINI)]).to_string();
+    let error = convert_error(pair(MESSAGES, GEMINI), 429, wrapped);
+    assert_eq!(error["error"]["message"], "slow down");
+
+    let long = json!({"error":{"message":"é".repeat(5000)}}).to_string();
+    let error = convert_error(pair(GEMINI, CHAT), 400, long);
+    assert_eq!(error["error"]["message"].as_str().unwrap().len(), 4096);
+}
+
+#[test]
+fn native_errors_are_returned_unchanged() {
+    for dialect in TEXT {
+        let native = pair(dialect, dialect);
+        let body = Bytes::from_static(b"<html>gateway</html>");
+        let request = Bytes::from(request(dialect).to_string());
+        let (_, reply) = native.request(&request).unwrap().into_parts();
+        assert_eq!(reply.error(502, body.clone()).as_ptr(), body.as_ptr());
+    }
+}

@@ -4,70 +4,92 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
-use crate::ir::{IrAnnotation, IrOutputItem, IrOutputPart, IrWebSearchHit};
-pub(crate) fn collect_grounding_annotation(
-    annotation: &Value,
-    text: &str,
-    part_index: Option<usize>,
-    url_to_chunk: &mut HashMap<(String, String), usize>,
-    grounding_chunks: &mut Vec<Value>,
-    grounding_supports: &mut Vec<Value>,
-) {
-    let source = annotation.get("url_citation").unwrap_or(annotation);
-    if annotation
-        .get("type")
-        .and_then(Value::as_str)
-        .is_some_and(|t| t != "url_citation")
-        && annotation.get("url_citation").is_none()
-    {
-        return;
+use crate::ir::{
+    IrAnnotation, IrOutputItem, IrOutputPart, IrWebSearchHit, joined_text::char_range,
+};
+
+/// Builds the `groundingMetadata` of a candidate. Citations and search results
+/// refer to one list of sources by their position.
+#[derive(Debug, Default)]
+pub(crate) struct GroundingMetadata {
+    queries: Vec<String>,
+    chunks: Vec<Value>,
+    supports: Vec<Value>,
+    chunk_indices: HashMap<(String, String), usize>,
+}
+
+impl GroundingMetadata {
+    pub(crate) fn add_search(&mut self, query: Option<&str>, hits: &[IrWebSearchHit]) {
+        for query in query.into_iter().flat_map(|query| query.split("; ")) {
+            let query = query.trim();
+            if !query.is_empty() && !self.queries.iter().any(|seen| seen == query) {
+                self.queries.push(query.to_owned());
+            }
+        }
+        for hit in hits {
+            self.chunk_index(&hit.url, &hit.title);
+        }
     }
-    let Some(url) = source
-        .get("url")
-        .and_then(Value::as_str)
-        .filter(|u| !u.is_empty())
-    else {
-        return;
-    };
-    let title = source
-        .get("title")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let chunk_index = *url_to_chunk
-        .entry((url.to_owned(), title.to_owned()))
-        .or_insert_with(|| {
-            let idx = grounding_chunks.len();
-            grounding_chunks.push(json!({
-                "web": { "uri": url, "title": title }
-            }));
-            idx
-        });
-    let start_char = source
-        .get("start_index")
-        .and_then(Value::as_u64)
-        .and_then(|v| usize::try_from(v).ok());
-    let end_char = source
-        .get("end_index")
-        .and_then(Value::as_u64)
-        .and_then(|v| usize::try_from(v).ok());
-    if let (Some(start_c), Some(end_c)) = (start_char, end_char)
-        && start_c < end_c
-    {
-        let start_byte = char_offset_to_byte(text, start_c);
-        let end_byte = char_offset_to_byte(text, end_c);
-        if start_byte < end_byte {
-            let mut segment = json!({
-                "startIndex": start_byte,
-                "endIndex": end_byte,
-            });
+
+    /// Add a citation of `text`, which is one part or all text of a stream.
+    pub(crate) fn add_citation(
+        &mut self,
+        annotation: &Value,
+        text: &str,
+        part_index: Option<usize>,
+    ) {
+        let nested = annotation.get("url_citation");
+        let kind = annotation.get("type").and_then(Value::as_str);
+        if nested.is_none() && kind.is_some_and(|kind| kind != "url_citation") {
+            return;
+        }
+        let source = nested.unwrap_or(annotation);
+        let field = |key| source.get(key).and_then(Value::as_str).unwrap_or_default();
+        let url = field("url");
+        if url.is_empty() {
+            return;
+        }
+        let chunk_index = self.chunk_index(url, field("title"));
+        let Some((start, end)) = char_range(annotation) else {
+            return;
+        };
+        let start = char_offset_to_byte(text, start);
+        let end = char_offset_to_byte(text, end);
+        if start < end {
+            let mut segment = json!({ "startIndex": start, "endIndex": end });
             if let Some(part_index) = part_index {
                 segment["partIndex"] = json!(part_index);
             }
-            grounding_supports.push(json!({
+            self.supports.push(json!({
                 "segment": segment,
                 "groundingChunkIndices": [chunk_index],
             }));
         }
+    }
+
+    fn chunk_index(&mut self, url: &str, title: &str) -> usize {
+        let key = (url.to_owned(), title.to_owned());
+        *self.chunk_indices.entry(key).or_insert_with(|| {
+            self.chunks
+                .push(json!({ "web": { "uri": url, "title": title } }));
+            self.chunks.len() - 1
+        })
+    }
+
+    /// The metadata, or `None` without any search or source.
+    pub(crate) fn into_value(self) -> Option<Value> {
+        if self.chunks.is_empty() && self.queries.is_empty() {
+            return None;
+        }
+        let mut metadata = Map::new();
+        if !self.queries.is_empty() {
+            metadata.insert("webSearchQueries".to_owned(), json!(self.queries));
+        }
+        metadata.insert("groundingChunks".to_owned(), Value::Array(self.chunks));
+        if !self.supports.is_empty() {
+            metadata.insert("groundingSupports".to_owned(), Value::Array(self.supports));
+        }
+        Some(Value::Object(metadata))
     }
 }
 

@@ -158,9 +158,7 @@ impl StopFilter {
                     && matches!(reason, IrStopReason::EndTurn | IrStopReason::MaxTokens)
                 {
                     *reason = IrStopReason::EndTurn;
-                    if let OutboundStream::Anthropic(stream) = outbound {
-                        stream.matched_stop = Some(self.sequences[index].clone());
-                    }
+                    outbound.set_stop_sequence(self.sequences[index].clone());
                 }
             }
             // Never scan hidden reasoning, tool arguments, or refusal text.

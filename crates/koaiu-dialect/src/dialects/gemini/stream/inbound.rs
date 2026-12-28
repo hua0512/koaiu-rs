@@ -19,7 +19,7 @@ use crate::{
         },
     },
     ir::{
-        IrAnnotation, IrCallSignature, IrReasoningReplay, IrStopReason, ReturnContext,
+        CallIds, IrAnnotation, IrCallSignature, IrReasoningReplay, IrStopReason, ReturnContext,
         stream::{FastDeltaFacts, IrStreamEvent, NonNullU64, OutboundStream, Presence, SingleItem},
     },
     sse::SseEvent,
@@ -67,6 +67,7 @@ struct ClosedTextSlot {
 pub(crate) struct GeminiStreamIn {
     target: Dialect,
     return_context: ReturnContext,
+    call_ids: CallIds,
     projection: crate::translate::ReplayProjection,
     created_sent: bool,
     terminal_sent: bool,
@@ -100,6 +101,7 @@ impl GeminiStreamIn {
         Self {
             projection,
             target,
+            call_ids: return_context.reply_call_ids(),
             return_context,
             created_sent: false,
             terminal_sent: false,
@@ -266,8 +268,15 @@ impl GeminiStreamIn {
             return Ok(out);
         }
 
-        if (self.finish_reason.is_some() || self.prompt_blocked) && self.partial_call.is_some() {
-            return Err(gemini::incomplete_partial_call_error(self.target));
+        if (self.finish_reason.is_some() || self.prompt_blocked)
+            && let Some(partial) = self.partial_call.take()
+        {
+            // Only a reply that stopped early can end inside a call.
+            let reason = self.finish_reason.as_deref().unwrap_or("SAFETY");
+            if gemini_finish_reason_to_status(reason).0 != "incomplete" {
+                return Err(gemini::incomplete_partial_call_error(self.target));
+            }
+            out.extend(self.push_unfinished_call(partial)?);
         }
         if (self.finish_reason.is_some() || self.prompt_blocked)
             && self
@@ -416,7 +425,7 @@ impl GeminiStreamIn {
             if self.partial_call.is_some() || call.partial_args.is_some() || call.will_continue {
                 return self.push_partial_function_call(call, thought_signature);
             }
-            return Ok(self.push_function_call(call, thought_signature));
+            return self.push_function_call(call, thought_signature);
         }
         if self.partial_call.is_some()
             && (thought
@@ -510,7 +519,7 @@ impl GeminiStreamIn {
             return Ok(out);
         }
         let (finalized_call, finalized_signature) = partial.into_function_call();
-        out.extend(self.push_function_call(finalized_call, finalized_signature));
+        out.extend(self.push_function_call(finalized_call, finalized_signature)?);
         Ok(out)
     }
 
@@ -663,15 +672,11 @@ impl GeminiStreamIn {
         &mut self,
         call: gemini::FunctionCall,
         thought_signature: Option<String>,
-    ) -> Vec<IrStreamEvent> {
+    ) -> Result<Vec<IrStreamEvent>> {
         let mut out = self.close_open_item();
         self.has_usable_output = true;
         let slot = self.alloc_slot();
-        let call_id = if call.id.is_empty() {
-            format!("call_{slot}")
-        } else {
-            call.id
-        };
+        let call_id = self.call_ids.assign(call.id)?;
         let name = if call.name.is_empty() {
             "tool".to_owned()
         } else {
@@ -703,7 +708,28 @@ impl GeminiStreamIn {
             final_arguments: Some(arguments),
             close_item: true,
         });
-        out
+        Ok(out)
+    }
+
+    /// The arguments arrive as paths and values, so there is no text to show.
+    fn push_unfinished_call(
+        &mut self,
+        partial: gemini::PartialFunctionCall,
+    ) -> Result<Vec<IrStreamEvent>> {
+        if partial.name.is_empty() {
+            return Ok(Vec::new());
+        }
+        let slot = self.alloc_slot();
+        let call_id = self.call_ids.assign(partial.id)?;
+        Ok(vec![
+            IrStreamEvent::ToolCallStart {
+                slot,
+                call_id,
+                name: partial.name,
+                thought_signature: partial.thought_signature.map(IrCallSignature::Gemini),
+            },
+            IrStreamEvent::ToolCallIncomplete { slot },
+        ])
     }
 
     fn emit_grounding_search(&mut self, extra: &Map<String, Value>) -> Vec<IrStreamEvent> {
@@ -722,6 +748,7 @@ impl GeminiStreamIn {
             id: Some("ws_gemini_0".to_owned()),
             query: search.query,
             hits: search.hits,
+            failed: false,
             rendered_text: None,
         }]
     }
@@ -739,7 +766,9 @@ impl GeminiStreamIn {
                 decoded.web_search_requests = Some(1);
             }
             out.push(IrStreamEvent::Usage(decoded));
-        } else if self.grounding_searched {
+        } else if self.grounding_searched && self.target == Dialect::AnthropicMessages {
+            // A Messages stream always reports counts, and unknown ones are
+            // zero. Other clients would take these zeros for a report.
             out.push(IrStreamEvent::Usage(crate::ir::IrUsage {
                 web_search_requests: Some(1),
                 ..crate::ir::IrUsage::default()

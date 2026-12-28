@@ -1,6 +1,6 @@
 //! DeepSeek model catalog, family identification, and published profiles.
 
-use crate::ingress::final_model_segment;
+use crate::{EffortFit, NativeLimits, ingress::final_model_segment};
 
 const DEEPSEEK_EFFORT_LEVELS: &[&str] = &["low", "high", "max"];
 const TEXT_ONLY_MODALITIES: &[&str] = &["text"];
@@ -60,12 +60,6 @@ pub fn is_deepseek_model(model: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("deepseek-"))
 }
 
-/// Verified direct DeepSeek Responses image contract.
-#[must_use]
-pub fn supports_responses_images(model: &str) -> bool {
-    profile(model).is_some_and(|profile| profile.supports_responses_images)
-}
-
 /// Verified serving names that map to an official DeepSeek reference model.
 #[must_use]
 pub fn canonical_reference_model(model: &str) -> Option<&'static str> {
@@ -78,4 +72,14 @@ pub fn canonical_reference_model(model: &str) -> Option<&'static str> {
                 .any(|alias| basename.eq_ignore_ascii_case(alias)))
         .then_some(profile.canonical_model)
     })
+}
+
+pub(crate) fn limits(model: &str) -> Option<NativeLimits> {
+    let window = profile(model)?.context_window;
+    Some(NativeLimits::new(Some(window), None))
+}
+
+pub(crate) fn effort(model: &str, label: &str) -> Option<EffortFit> {
+    let profile = profile(model)?;
+    Some(EffortFit::from_levels(label, profile.effort_levels))
 }

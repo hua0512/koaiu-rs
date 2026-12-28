@@ -9,10 +9,13 @@ use crate::{
     dialects::anthropic::{self, ContentBlock, KnownBlock},
     ir::{
         IrAnnotation, IrCallSignature, IrOutputItem, IrOutputPart, IrOutputToolCall,
-        IrReasoningReplay, IrResponse, IrStopReason,
+        IrReasoningReplay, IrResponse, IrStopReason, IrWebSearchHit,
     },
-    tools::arguments::sanitize_read_input,
+    tools::arguments::{INCOMPLETE, object_arguments, sanitize_read_input},
     translate::ResponseTranslator,
+    web_search::{
+        MessagesSearch, MessagesSearches, is_web_search_server_call, messages_search_query,
+    },
 };
 pub(crate) fn decode_response(
     body: crate::translate::RequestInput<'_>,
@@ -57,6 +60,14 @@ pub(crate) fn decode_response(
     };
 
     let mut outputs = Vec::new();
+    let mut searches = MessagesSearches::default();
+    let search_item = |search: MessagesSearch| IrOutputItem::WebSearch {
+        id: Some(search.id),
+        query: Some(search.query),
+        hits: search.hits,
+        failed: search.failed,
+        rendered_text: None,
+    };
     for block in resp.content {
         match block {
             ContentBlock::Known(KnownBlock::Text { text, extra }) => {
@@ -116,8 +127,8 @@ pub(crate) fn decode_response(
                 input,
                 extra,
             }) => {
-                let cutoff = stop_reason == IrStopReason::MaxTokens
-                    && input.as_object().is_some_and(Map::is_empty);
+                let cutoff =
+                    stop_reason.stops_early() && input.as_object().is_some_and(Map::is_empty);
                 let arguments = if cutoff {
                     String::new()
                 } else {
@@ -136,28 +147,26 @@ pub(crate) fn decode_response(
                     name,
                     arguments,
                     thought_signature,
-                    status: cutoff.then(|| "incomplete".to_owned()),
+                    status: cutoff.then(|| INCOMPLETE.to_owned()),
                 }));
             }
             ContentBlock::Known(KnownBlock::ToolResult { .. }) => {}
-            ContentBlock::Unknown(raw) => {
-                if raw.get("type").and_then(Value::as_str) == Some("redacted_thinking") {
+            ContentBlock::Unknown(raw) => match raw.get("type").and_then(Value::as_str) {
+                Some("redacted_thinking") => {
                     reply.replay_projection().unrepresentable("/content/data")?;
                 }
-                if let Some(text) = crate::web_search::anthropic_search_text(&raw)
-                    .or_else(|| crate::web_search::anthropic_search_result_text(&raw))
-                {
-                    outputs.push(IrOutputItem::Message {
-                        parts: vec![IrOutputPart::Text {
-                            text,
-                            annotations: Vec::new(),
-                            logprobs: None,
-                        }],
-                    });
+                Some("server_tool_use") if is_web_search_server_call(&raw) => {
+                    let id = raw["id"].as_str().unwrap_or_default();
+                    searches.call(id, messages_search_query(&raw["input"]));
                 }
-            }
+                Some("web_search_tool_result") => {
+                    outputs.push(search_item(searches.result(&raw)));
+                }
+                _ => {}
+            },
         }
     }
+    outputs.extend(searches.unfinished().map(search_item));
 
     Ok(IrResponse {
         id: resp.id,
@@ -172,7 +181,7 @@ pub(crate) fn decode_response(
     })
 }
 
-pub(crate) fn encode_response(ir: IrResponse) -> anthropic::Response {
+pub(crate) fn encode_response(ir: IrResponse) -> Result<anthropic::Response> {
     let mut content = Vec::new();
     let mut search_blocks = Vec::new();
     let mut has_tool_use = false;
@@ -197,15 +206,12 @@ pub(crate) fn encode_response(ir: IrResponse) -> anthropic::Response {
                             annotations,
                             ..
                         } => {
-                            let part_start_chars = text.chars().count();
                             text.push_str(&fragment);
                             if has_structured_search {
                                 for ann in &annotations {
-                                    if let Some(citation) = annotation_to_anthropic_citation(
-                                        &ann.raw,
-                                        &fragment,
-                                        part_start_chars,
-                                    ) {
+                                    if let Some(citation) =
+                                        annotation_to_anthropic_citation(&ann.raw, &fragment)
+                                    {
                                         citations.push(citation);
                                     }
                                 }
@@ -255,15 +261,10 @@ pub(crate) fn encode_response(ir: IrResponse) -> anthropic::Response {
                 }));
             }
             IrOutputItem::ToolCall(call) => {
-                has_tool_use = true;
-                let mut input: Value = if call.arguments.trim().is_empty() {
-                    Value::Object(Map::new())
-                } else {
-                    match serde_json::from_str::<Value>(&call.arguments) {
-                        Ok(Value::Object(map)) => Value::Object(map),
-                        _ => Value::Object(Map::new()),
-                    }
+                let Some(mut input) = object_arguments(&call)? else {
+                    continue;
                 };
+                has_tool_use = true;
                 sanitize_read_input(&call.name, &mut input);
                 let mut extra = Map::new();
                 if let Some(IrCallSignature::Gemini(sig)) = call.thought_signature {
@@ -283,6 +284,7 @@ pub(crate) fn encode_response(ir: IrResponse) -> anthropic::Response {
                 id,
                 query,
                 hits,
+                failed,
                 rendered_text,
             } => {
                 let count_key = id
@@ -299,23 +301,8 @@ pub(crate) fn encode_response(ir: IrResponse) -> anthropic::Response {
                         "name": "web_search",
                         "input": { "query": query_str },
                     })));
-                    let results: Vec<Value> = hits
-                        .into_iter()
-                        .map(|hit| {
-                            json!({
-                                "type": "web_search_result",
-                                "title": hit.title,
-                                "url": hit.url,
-                                "encrypted_content": "",
-                                "page_age": hit.page_age,
-                            })
-                        })
-                        .collect();
-                    search_blocks.push(ContentBlock::Unknown(json!({
-                        "type": "web_search_tool_result",
-                        "tool_use_id": tool_use_id,
-                        "content": results,
-                    })));
+                    let result = search_result_block(&tool_use_id, hits, failed);
+                    search_blocks.push(ContentBlock::Unknown(result));
                 } else {
                     if let Some(id) = id {
                         search_ids.insert(id);
@@ -418,7 +405,34 @@ pub(crate) fn encode_response(ir: IrResponse) -> anthropic::Response {
         );
     }
 
-    out
+    Ok(out)
+}
+
+/// The `web_search_tool_result` block for a search of another provider.
+pub(crate) fn search_result_block(
+    tool_use_id: &str,
+    hits: Vec<IrWebSearchHit>,
+    failed: bool,
+) -> Value {
+    let content = if failed && hits.is_empty() {
+        json!({ "type": "web_search_tool_result_error", "error_code": "unavailable" })
+    } else {
+        let results = hits.into_iter().map(|hit| {
+            json!({
+                "type": "web_search_result",
+                "title": hit.title,
+                "url": hit.url,
+                "encrypted_content": "",
+                "page_age": hit.page_age,
+            })
+        });
+        results.collect()
+    };
+    json!({
+        "type": "web_search_tool_result",
+        "tool_use_id": tool_use_id,
+        "content": content,
+    })
 }
 
 /// Project Anthropic text-block `citations` into Responses `url_citation`
@@ -458,11 +472,7 @@ pub(crate) fn anthropic_citations_to_annotations(citations: &[Value], text: &str
         .collect()
 }
 
-pub(crate) fn annotation_to_anthropic_citation(
-    annotation: &Value,
-    text: &str,
-    _part_start_chars: usize,
-) -> Option<Value> {
+pub(crate) fn annotation_to_anthropic_citation(annotation: &Value, text: &str) -> Option<Value> {
     let source = annotation.get("url_citation").unwrap_or(annotation);
     if annotation
         .get("type")

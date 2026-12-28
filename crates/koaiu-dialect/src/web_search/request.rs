@@ -1096,11 +1096,11 @@ fn requires_native_history(dialect: Dialect, body: &Value) -> bool {
                             Kind::ToolSearchCall | Kind::ToolSearchOutput => {
                                 item["execution"] != "client"
                             }
+                            Kind::WebSearchCall => !super::is_portable_search_item(item),
                             Kind::ClockCall
                             | Kind::ClockCallOutput
                             | Kind::ReasoningDeadline
                             | Kind::CurrentTimeReminder
-                            | Kind::WebSearchCall
                             | Kind::ItemReference
                             | Kind::Compaction
                             | Kind::Unknown => true,

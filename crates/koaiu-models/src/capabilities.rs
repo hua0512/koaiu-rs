@@ -29,7 +29,7 @@ impl CatalogModality {
     }
 }
 
-fn canonical_effort(value: &str) -> Option<&'static str> {
+pub(crate) fn canonical_effort(value: &str) -> Option<&'static str> {
     match value {
         "none" => Some("none"),
         "minimal" => Some("minimal"),
@@ -52,9 +52,17 @@ pub struct CatalogFacts {
     context_window: Option<u64>,
     max_output_tokens: Option<u64>,
     reasoning_efforts: Option<Box<[&'static str]>>,
+    provider_scoped: bool,
 }
 
 impl CatalogFacts {
+    /// Whether the provider you asked about lists the model itself. If not,
+    /// this is the global entry.
+    #[must_use]
+    pub fn is_provider_scoped(&self) -> bool {
+        self.provider_scoped
+    }
+
     /// Declared input modalities, including an explicitly empty list.
     #[must_use]
     pub fn input(&self) -> Option<&[CatalogModality]> {
@@ -130,7 +138,7 @@ struct RawFacts<'a> {
 }
 
 impl RawFacts<'_> {
-    fn resolve(self) -> CatalogFacts {
+    fn resolve(self, provider_scoped: bool) -> CatalogFacts {
         let input = self.input.map(|modalities| {
             let mut present = [false; 4];
             for value in modalities {
@@ -172,14 +180,21 @@ impl RawFacts<'_> {
                 .output
                 .filter(|limit| (1..=100_000_000).contains(limit)),
             reasoning_efforts,
+            provider_scoped,
         }
     }
 }
 
-fn resolve_map(raw: HashMap<Cow<'_, str>, RawFacts<'_>>) -> HashMap<Box<str>, CatalogFacts> {
+fn resolve_map(
+    raw: HashMap<Cow<'_, str>, RawFacts<'_>>,
+    provider_scoped: bool,
+) -> HashMap<Box<str>, CatalogFacts> {
     let mut resolved = HashMap::with_capacity(raw.len());
     for (id, facts) in raw {
-        resolved.insert(id.into_owned().into_boxed_str(), facts.resolve());
+        resolved.insert(
+            id.into_owned().into_boxed_str(),
+            facts.resolve(provider_scoped),
+        );
     }
     resolved
 }
@@ -190,28 +205,29 @@ fn snapshot() -> &'static Snapshot {
         let raw: RawSnapshot<'static> =
             serde_json::from_str(include_str!("../data/models_dev_capabilities.json"))
                 .expect("vendored models.dev capability snapshot");
-        let models = resolve_map(raw.models);
+        let models = resolve_map(raw.models, false);
         let mut providers = HashMap::with_capacity(raw.providers.len());
         for (provider, entries) in raw.providers {
-            providers.insert(provider.into_owned().into_boxed_str(), resolve_map(entries));
+            providers.insert(
+                provider.into_owned().into_boxed_str(),
+                resolve_map(entries, true),
+            );
         }
         Snapshot { models, providers }
     })
 }
 
-/// Returns catalog facts for `model`, preferring `family`'s vendor entry.
+/// Find the entry for `model`, preferring the one of `provider`.
 ///
 /// Candidate order: exact id, lowercase, without the `[1m]` marker, the last
 /// path segment, Bedrock region/vendor prefixes removed, snapshot/date suffixes
 /// removed, then `-` between digits read as `.` (`deepseek-v4-1` matches
 /// `deepseek-v4.1`).
-#[must_use]
-pub fn capability_facts(family: &str, model: &str) -> Option<&'static CatalogFacts> {
-    let trimmed = model.trim();
-    if trimmed.is_empty() {
+pub(crate) fn lookup(provider: &str, model: &str) -> Option<&'static CatalogFacts> {
+    if model.is_empty() {
         return None;
     }
-    snapshot().lookup(family, trimmed)
+    snapshot().lookup(provider, model)
 }
 
 impl Snapshot {

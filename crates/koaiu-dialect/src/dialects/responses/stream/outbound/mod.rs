@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 use crate::{
     DialectError, Result,
+    dialects::responses::codec::web_search_item,
     ir::{
         IrCallSignature, IrReasoningReplay, IrUsage, RestoredResponsesTool, ReturnContext,
         restored_tool_output_item,
@@ -584,6 +585,7 @@ impl ResponsesStreamOut {
                 id,
                 query,
                 hits,
+                failed,
                 rendered_text: _,
             } => {
                 if query.is_some() || !hits.is_empty() {
@@ -591,32 +593,13 @@ impl ResponsesStreamOut {
                     let mut out = self.ensure_created();
                     let output_index = self.alloc_output_index();
                     let ws_id = id.unwrap_or_else(|| format!("ws_{output_index}"));
-                    let query_str = query.unwrap_or_default();
-                    let queries: Vec<&str> = query_str
-                        .split("; ")
-                        .map(str::trim)
-                        .filter(|q| !q.is_empty())
-                        .collect();
-                    let sources: Vec<Value> = hits
-                        .into_iter()
-                        .map(|hit| json!({ "type": "url", "url": hit.url }))
-                        .collect();
                     let added_item = json!({
                         "type": "web_search_call",
                         "id": ws_id,
                         "status": "in_progress",
                     });
-                    let done_item = json!({
-                        "type": "web_search_call",
-                        "id": ws_id,
-                        "status": "completed",
-                        "action": {
-                            "type": "search",
-                            "query": query_str,
-                            "queries": queries,
-                            "sources": sources,
-                        },
-                    });
+                    let query = query.unwrap_or_default();
+                    let done_item = web_search_item(&ws_id, &query, &hits, failed);
                     self.charge_bytes(crate::json_serialized_len(&done_item).unwrap_or(0))?;
                     out.push(self.event(
                         "response.output_item.added",

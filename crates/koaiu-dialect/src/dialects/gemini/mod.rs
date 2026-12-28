@@ -23,6 +23,19 @@ pub use types::{
     exceptional_finish_reason, usage_gemini_to_responses, usage_metadata,
 };
 
+/// Whether a response or stream frame reports an unsuccessful end.
+pub(crate) fn reports_failure(value: &serde_json::Value) -> bool {
+    let value = value.get("response").unwrap_or(value);
+    value.get("error").is_some_and(|error| !error.is_null())
+        || value
+            .get("candidates")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|candidate| candidate.get("finishReason")?.as_str())
+            .any(|reason| codec::gemini_finish_reason_to_status(reason).0 == "failed")
+}
+
 /// Return the first Gemini control requiring native execution.
 pub(crate) fn native_control(
     cache: Option<&serde_json::Value>,

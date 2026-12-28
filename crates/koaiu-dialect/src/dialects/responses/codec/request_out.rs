@@ -10,7 +10,8 @@ use crate::{
         IrCallSignature, IrContentPart, IrCustomToolFormat, IrInputItem, IrMedia, IrMediaKind,
         IrMediaSource, IrOutputFormat, IrReasoningReplay, IrRequest, IrRole, IrThinkingMode,
         IrThinkingRequest, IrTool, IrToolArguments, IrToolCallKind, IrToolChoice, IrToolKind,
-        IrToolResultContent, IrToolSelector, TOOL_ERROR_PREFIX, sanitize_chat_tool_id,
+        IrToolResultContent, IrToolSelector, RequestOptions, TOOL_ERROR_PREFIX,
+        sanitize_chat_tool_id,
     },
 };
 /// Reserve valid IDs before aliasing so even a later explicit call cannot
@@ -54,7 +55,10 @@ fn shorten_chat_history_ids(items: &mut [IrInputItem]) {
     }
 }
 
-pub(crate) fn encode_request(mut ir: IrRequest) -> Result<responses::Request> {
+pub(crate) fn encode_request(
+    mut ir: IrRequest,
+    options: &RequestOptions,
+) -> Result<responses::Request> {
     if ir.source == Dialect::OpenAiChatCompletions {
         shorten_chat_history_ids(&mut ir.items);
     }
@@ -451,8 +455,10 @@ pub(crate) fn encode_request(mut ir: IrRequest) -> Result<responses::Request> {
             Value::String(retention),
         );
     }
-    let always_reasoning_gpt6 = koaiu_models::openai::gpt6_profile(&ir.model)
+    let facts = &options.model_facts;
+    let always_reasoning_gpt6 = koaiu_models::openai::gpt6_profile(facts.rules(&ir.model))
         .is_some_and(|profile| !profile.supports_none_effort);
+    let takes_sampling = facts.sampling_controls == Some(true) || !always_reasoning_gpt6;
     if ir.openai_controls.include_output_logprobs && !always_reasoning_gpt6 {
         if let Some(top_logprobs) = ir.openai_controls.top_logprobs.filter(|n| *n > 0) {
             extra.insert("top_logprobs".to_owned(), Value::from(top_logprobs));
@@ -488,12 +494,8 @@ pub(crate) fn encode_request(mut ir: IrRequest) -> Result<responses::Request> {
         tools,
         tool_choice,
         stream: ir.stream,
-        temperature: (!always_reasoning_gpt6)
-            .then_some(ir.sampling.temperature)
-            .flatten(),
-        top_p: (!always_reasoning_gpt6)
-            .then_some(ir.sampling.top_p)
-            .flatten(),
+        temperature: takes_sampling.then_some(ir.sampling.temperature).flatten(),
+        top_p: takes_sampling.then_some(ir.sampling.top_p).flatten(),
         store: ir.openai_controls.disable_storage.then_some(false),
         previous_response_id: None,
         metadata: ir.metadata.and_then(responses::normalize_metadata),
@@ -845,4 +847,35 @@ fn encode_responses_media(media: IrMedia) -> Option<Value> {
         block["cache_control"] = control;
     }
     Some(block)
+}
+
+impl crate::ir::controls::CarriesControl for responses::Request {
+    fn carries(&self, path: &'static str, control: &crate::ir::controls::Control) -> bool {
+        use crate::ir::controls::{Control, carries_metadata, field_name};
+        let extra = |name: &str| self.extra.contains_key(name);
+        let text = |name: &str| {
+            self.extra
+                .get("text")
+                .is_some_and(|text| text.get(name).is_some())
+        };
+        match control {
+            Control::Temperature => self.temperature.is_some(),
+            Control::TopP => self.top_p.is_some(),
+            Control::TopK => extra("top_k"),
+            Control::PresencePenalty => extra("presence_penalty"),
+            Control::FrequencyPenalty => extra("frequency_penalty"),
+            // An omitted effort leaves the model's default reasoning on.
+            Control::Reasoning { .. } => self.reasoning.is_some(),
+            Control::OutputFormat => text("format"),
+            Control::ServiceTier => extra("service_tier"),
+            Control::Metadata { entries } => carries_metadata(self.metadata.as_ref(), *entries),
+            Control::Verbosity => text("verbosity"),
+            Control::Logprobs => extra("include"),
+            Control::TopLogprobs => extra("top_logprobs"),
+            Control::Store(store) => self.store == Some(*store),
+            Control::MaxToolCalls => extra("max_tool_calls"),
+            Control::Field => extra(field_name(path)),
+            Control::Unrecognized(name) => extra(name),
+        }
+    }
 }

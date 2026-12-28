@@ -1,6 +1,6 @@
 //! Chat-carried Gemini thought-signature codecs, collectors, and rewriters.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use base64::{
     Engine,
@@ -9,7 +9,11 @@ use base64::{
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
-use super::{SKIP_THOUGHT_SIGNATURE, gemini_material};
+use super::{
+    ReplayMaterialRef, SKIP_THOUGHT_SIGNATURE, request::ReplayTrust, signed_ids,
+    signed_ids::SignedIds,
+};
+use crate::Dialect;
 
 /// Marker introducing a Chat-carried Gemini thought signature suffix on tool
 /// call IDs and `reasoning_details` carrier entries.
@@ -39,7 +43,7 @@ impl<'a> ParsedChatGeminiSig<'a> {
     /// Returns the bare tool-call ID with any `__ts...` suffix stripped, or
     /// `raw` unchanged when unsigned.
     #[must_use]
-    pub fn own_id_or(self, raw: &'a str) -> &'a str {
+    pub(crate) fn own_id_or(self, raw: &'a str) -> &'a str {
         match self {
             Self::Kept { own_id, .. } | Self::Inline { own_id, .. } => own_id,
             Self::Unsigned => raw,
@@ -215,33 +219,6 @@ pub(crate) fn extract_google_extra_signature(extra_content: Option<&Value>) -> O
         .filter(|sig| !sig.is_empty())
 }
 
-fn visit_chat_text_sig_carriers(
-    details: Option<&Value>,
-    reverse: bool,
-    mut visit: impl FnMut(&str),
-) {
-    let mut visit_entry = |entry: &Value| {
-        if let Some(obj) = entry.as_object()
-            && is_chat_gemini_text_sig_entry(obj)
-            && let Some(data) = obj.get("data").and_then(Value::as_str)
-        {
-            visit(data);
-        }
-    };
-    match details {
-        Some(Value::Array(entries)) => {
-            if reverse {
-                entries.iter().rev().for_each(&mut visit_entry);
-            } else {
-                entries.iter().for_each(&mut visit_entry);
-            }
-        }
-        Some(entry @ Value::Object(_)) => visit_entry(entry),
-        Some(Value::String(data)) if data.starts_with(CHAT_GEMINI_SIG_MARK) => visit(data),
-        _ => {}
-    }
-}
-
 fn retain_chat_text_sig_carriers(
     msg_obj: &mut serde_json::Map<String, Value>,
     mut keep_data: impl FnMut(&str) -> bool,
@@ -289,90 +266,6 @@ fn retain_chat_text_sig_carriers(
     removed
 }
 
-/// Collects all deduplicated 16-character stored Gemini signature reference keys
-/// referenced anywhere in a Chat request (`tool_calls[].id`, `tool_call_id`,
-/// `reasoning_details`, and `extra_content.google.thought_signature`), iterating
-/// from newest turns to oldest so recent turns survive under the replay cap.
-///
-/// Inline signatures and references share the same lookup key.
-#[must_use]
-pub fn collect_chat_gemini_sig_keys(body: &Value) -> Vec<String> {
-    let mut keys = Vec::new();
-    let mut seen = HashSet::new();
-    let mut push = |key: &str| {
-        if keys.len() < koaiu_protocol::MAX_REPLAY_OPAQUE_REASONING_MATERIALS
-            && seen.insert(key.to_owned())
-        {
-            keys.push(key.to_owned());
-        }
-    };
-    let Some(messages) = body.get("messages").and_then(Value::as_array) else {
-        return keys;
-    };
-    for msg in messages.iter().rev() {
-        if let Some(id) = msg.get("tool_call_id").and_then(Value::as_str) {
-            push_parsed_sig_key(parse_chat_signed_id(id), &mut push);
-        }
-        if let Some(calls) = msg.get("tool_calls").and_then(Value::as_array) {
-            for call in calls.iter().rev() {
-                if let Some(id) = call.get("id").and_then(Value::as_str) {
-                    push_parsed_sig_key(parse_chat_signed_id(id), &mut push);
-                }
-                if let Some(signature) = extract_google_extra_signature(call.get("extra_content"))
-                    && signature != SKIP_THOUGHT_SIGNATURE
-                {
-                    push(&gemini_sig_key(signature));
-                }
-            }
-        }
-        visit_chat_text_sig_carriers(msg.get("reasoning_details"), true, |data| {
-            push_parsed_sig_key(parse_chat_text_sig_carrier(data), &mut push);
-        });
-    }
-    keys
-}
-
-fn push_parsed_sig_key(parsed: ParsedChatGeminiSig<'_>, push: &mut impl FnMut(&str)) {
-    match parsed {
-        ParsedChatGeminiSig::Kept { key, .. } => push(key),
-        ParsedChatGeminiSig::Inline { signature, .. } => {
-            if signature != SKIP_THOUGHT_SIGNATURE {
-                push(&gemini_sig_key(&signature));
-            }
-        }
-        ParsedChatGeminiSig::Unsigned => {}
-    }
-}
-
-fn push_inline_replay_material(parsed: ParsedChatGeminiSig<'_>, fields: &mut Vec<Value>) {
-    if let ParsedChatGeminiSig::Inline { signature, .. } = parsed
-        && signature != SKIP_THOUGHT_SIGNATURE
-    {
-        fields.push(gemini_material(&signature));
-    }
-}
-
-pub(super) fn collect_chat_gemini_replay_materials(message: &Value, fields: &mut Vec<Value>) {
-    if let Some(id) = message.get("tool_call_id").and_then(Value::as_str) {
-        push_inline_replay_material(parse_chat_signed_id(id), fields);
-    }
-    if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
-        for call in calls {
-            if let Some(sig) = extract_google_extra_signature(call.get("extra_content"))
-                && sig != SKIP_THOUGHT_SIGNATURE
-            {
-                fields.push(gemini_material(sig));
-            }
-            if let Some(id) = call.get("id").and_then(Value::as_str) {
-                push_inline_replay_material(parse_chat_signed_id(id), fields);
-            }
-        }
-    }
-    visit_chat_text_sig_carriers(message.get("reasoning_details"), false, |data| {
-        push_inline_replay_material(parse_chat_text_sig_carrier(data), fields);
-    });
-}
-
 /// Outcome of [`rewrite_chat_gemini_signatures_for_passthrough`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ChatGeminiRewriteReport {
@@ -387,7 +280,7 @@ impl ChatGeminiRewriteReport {
     }
 }
 
-fn is_same_signer_signature(
+pub(super) fn is_same_signer_signature(
     same_signer_signatures: &HashMap<String, String>,
     signature: &str,
 ) -> bool {
@@ -457,13 +350,17 @@ fn clear_google_extra_content(call_obj: &mut serde_json::Map<String, Value>) {
 /// Strips Chat-carried Gemini signature markers from a Chat request destined
 /// for a Chat passthrough upstream, preserving same-signer carriers and
 /// [`SKIP_THOUGHT_SIGNATURE`] while restoring `extra_content.google.thought_signature`
-/// only for signatures belonging to the same upstream signer.
+/// only for signatures belonging to the same upstream signer. Calls whose IDs
+/// differ only in the signature stay distinct.
 #[must_use]
 pub fn rewrite_chat_gemini_signatures_for_passthrough(
     body: &mut Value,
     same_signer_signatures: &HashMap<String, String>,
 ) -> ChatGeminiRewriteReport {
     let mut report = ChatGeminiRewriteReport::default();
+    let renames = SignedIds::find(body, Dialect::OpenAiChatCompletions)
+        .map(|ids| ids.rename(|id| strip_chat_signed_id(id) != id).0)
+        .unwrap_or_default();
     let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
         return report;
     };
@@ -480,16 +377,14 @@ pub fn rewrite_chat_gemini_signatures_for_passthrough(
             .map(str::to_owned)
         {
             match parse_chat_signed_id(&id) {
-                ParsedChatGeminiSig::Kept { own_id, key } => {
-                    msg_obj.insert("tool_call_id".to_owned(), Value::String(own_id.to_owned()));
+                ParsedChatGeminiSig::Kept { key, .. } => {
                     if same_signer_signatures.contains_key(key) {
                         report.restored += 1;
                     } else {
                         report.stripped += 1;
                     }
                 }
-                ParsedChatGeminiSig::Inline { own_id, signature } => {
-                    msg_obj.insert("tool_call_id".to_owned(), Value::String(own_id.to_owned()));
+                ParsedChatGeminiSig::Inline { signature, .. } => {
                     if signature == SKIP_THOUGHT_SIGNATURE
                         || is_same_signer_signature(same_signer_signatures, &signature)
                     {
@@ -514,8 +409,7 @@ pub fn rewrite_chat_gemini_signatures_for_passthrough(
                     .map(str::to_owned)
                 {
                     match parse_chat_signed_id(&id) {
-                        ParsedChatGeminiSig::Kept { own_id, key } => {
-                            call_obj.insert("id".to_owned(), Value::String(own_id.to_owned()));
+                        ParsedChatGeminiSig::Kept { key, .. } => {
                             if let Some(sig) = same_signer_signatures.get(key) {
                                 resolved_sig = Some(sig.clone());
                             } else {
@@ -523,8 +417,7 @@ pub fn rewrite_chat_gemini_signatures_for_passthrough(
                                 report.stripped += 1;
                             }
                         }
-                        ParsedChatGeminiSig::Inline { own_id, signature } => {
-                            call_obj.insert("id".to_owned(), Value::String(own_id.to_owned()));
+                        ParsedChatGeminiSig::Inline { signature, .. } => {
                             if signature == SKIP_THOUGHT_SIGNATURE
                                 || is_same_signer_signature(same_signer_signatures, &signature)
                             {
@@ -559,97 +452,30 @@ pub fn rewrite_chat_gemini_signatures_for_passthrough(
             }
         }
     }
+    signed_ids::apply(body, renames);
     report
 }
 
-/// Remove untrusted Chat carriers and preserve bare call IDs and unrelated
-/// fields. The caller supplies reference keys and signatures for a single
-/// verified signer. The callback can also accept inline material. Returns
-/// the number of removed carriers.
-#[must_use]
-pub fn clean_foreign_chat_gemini_signatures(
-    body: &mut Value,
-    same_signer_signatures: &HashMap<String, String>,
-    keep_material: &mut dyn FnMut(&Value) -> bool,
-) -> usize {
-    let mut is_owned_sig = |signature: &str| {
-        signature == SKIP_THOUGHT_SIGNATURE
-            || is_same_signer_signature(same_signer_signatures, signature)
-            || keep_material(&gemini_material(signature))
-    };
+/// Remove the foreign Gemini signatures of calls in `extra_content`. The text
+/// carriers and the IDs are cleaned like those of every format.
+pub(super) fn clean_chat_signatures(body: &mut Value, trust: &mut ReplayTrust<'_>) -> usize {
     let mut cleaned = 0;
-    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
-        return cleaned;
-    };
-    for message in messages {
-        let Some(message_obj) = message.as_object_mut() else {
-            continue;
-        };
-        cleaned += retain_chat_text_sig_carriers(message_obj, |data| {
-            match parse_chat_text_sig_carrier(data) {
-                ParsedChatGeminiSig::Kept { key, .. } => same_signer_signatures.contains_key(key),
-                ParsedChatGeminiSig::Inline { signature, .. } => is_owned_sig(&signature),
-                ParsedChatGeminiSig::Unsigned => false,
-            }
-        });
-        if let Some(id) = message_obj
-            .get("tool_call_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-        {
-            match parse_chat_signed_id(&id) {
-                ParsedChatGeminiSig::Kept { own_id, key }
-                    if !same_signer_signatures.contains_key(key) =>
-                {
-                    message_obj.insert("tool_call_id".to_owned(), Value::String(own_id.to_owned()));
-                    cleaned += 1;
-                }
-                ParsedChatGeminiSig::Inline { own_id, signature } if !is_owned_sig(&signature) => {
-                    message_obj.insert("tool_call_id".to_owned(), Value::String(own_id.to_owned()));
-                    cleaned += 1;
-                }
-                _ => {}
-            }
-        }
-        if let Some(Value::Array(calls)) = message_obj.get_mut("tool_calls") {
-            for call in calls {
-                let Some(call_obj) = call.as_object_mut() else {
-                    continue;
-                };
-                let mut strip_extra = false;
-                if let Some(id) = call_obj
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                {
-                    match parse_chat_signed_id(&id) {
-                        ParsedChatGeminiSig::Kept { own_id, key }
-                            if !same_signer_signatures.contains_key(key) =>
-                        {
-                            call_obj.insert("id".to_owned(), Value::String(own_id.to_owned()));
-                            cleaned += 1;
-                            strip_extra = true;
-                        }
-                        ParsedChatGeminiSig::Inline { own_id, signature }
-                            if !is_owned_sig(&signature) =>
-                        {
-                            call_obj.insert("id".to_owned(), Value::String(own_id.to_owned()));
-                            cleaned += 1;
-                            strip_extra = true;
-                        }
-                        _ => {}
-                    }
-                }
-                let foreign_extra = extract_google_extra_signature(call_obj.get("extra_content"))
-                    .is_some_and(|signature| !is_owned_sig(signature));
-                if strip_extra {
-                    // A stripped reference never keeps its restored carrier.
-                    clear_google_extra_content(call_obj);
-                } else if foreign_extra {
-                    clear_google_extra_content(call_obj);
-                    cleaned += 1;
-                }
-            }
+    let messages = body.get_mut("messages").and_then(Value::as_array_mut);
+    let calls = messages
+        .into_iter()
+        .flatten()
+        .filter_map(|message| message.get_mut("tool_calls")?.as_array_mut())
+        .flatten()
+        .filter_map(Value::as_object_mut);
+    for call in calls {
+        let is_foreign =
+            extract_google_extra_signature(call.get("extra_content")).is_some_and(|signature| {
+                signature != SKIP_THOUGHT_SIGNATURE
+                    && !trust.keeps(&ReplayMaterialRef::GeminiSignature(signature))
+            });
+        if is_foreign {
+            clear_google_extra_content(call);
+            cleaned += 1;
         }
     }
     cleaned

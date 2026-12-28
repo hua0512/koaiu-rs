@@ -5,10 +5,10 @@ use serde_json::Value;
 const MAX_CODE_CHARS: usize = 128;
 const MAX_MESSAGE_CHARS: usize = 1024;
 
-pub const RESPONSE_CANCELLED_CODE: &str = "response_cancelled";
+const RESPONSE_CANCELLED_CODE: &str = "response_cancelled";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ResponsesTerminalKind {
+pub(crate) enum ResponsesTerminalKind {
     Failed,
     Incomplete,
     Cancelled,
@@ -19,7 +19,7 @@ pub enum ResponsesTerminalKind {
 /// contain sensitive provider input. Limits count Unicode scalar values.
 #[must_use]
 #[derive(Clone, Eq, PartialEq)]
-pub struct ResponsesTerminal {
+pub(crate) struct ResponsesTerminal {
     pub kind: ResponsesTerminalKind,
     /// An error-envelope HTTP status, independent of the Response's string status.
     pub http_status: Option<u16>,
@@ -32,16 +32,9 @@ pub struct ResponsesTerminal {
     pub message: String,
 }
 
-/// Parse one JSON body, recognizing unsuccessful and incomplete terminal states.
-#[must_use]
-pub fn parse_responses_terminal(body: &str) -> Option<ResponsesTerminal> {
-    let value: Value = serde_json::from_str(body).ok()?;
-    classify_responses_terminal(&value)
-}
-
 /// Inspect an already parsed event or body for a non-success terminal.
 #[must_use]
-pub fn classify_responses_terminal(value: &Value) -> Option<ResponsesTerminal> {
+pub(crate) fn classify_responses_terminal(value: &Value) -> Option<ResponsesTerminal> {
     let event_type = value.get("type").and_then(Value::as_str).map(str::trim);
     let response = value.get("response").unwrap_or(value);
     let status = response
@@ -106,7 +99,7 @@ pub fn classify_responses_terminal(value: &Value) -> Option<ResponsesTerminal> {
 /// Classifies accepted completions that produced no usable output or a refusal.
 /// `emitted_output` covers output already delivered before the terminal object.
 #[must_use]
-pub fn classify_responses_completion(
+pub(crate) fn classify_responses_completion(
     value: &Value,
     emitted_output: bool,
 ) -> Option<ResponsesTerminal> {
@@ -119,35 +112,59 @@ pub fn classify_responses_completion(
     if !completed {
         return None;
     }
-    let output = response.get("output").and_then(Value::as_array);
-    let refused = output.into_iter().flatten().any(|item| {
-        item.get("content")
-            .and_then(Value::as_array)
-            .is_some_and(|parts| {
-                parts
-                    .iter()
-                    .any(|part| part.get("type").and_then(Value::as_str) == Some("refusal"))
-            })
-    });
-    if refused {
-        return Some(ResponsesTerminal {
+    match ResponsesOutput::read(response) {
+        ResponsesOutput::Refused => Some(ResponsesTerminal {
             kind: ResponsesTerminalKind::Incomplete,
             http_status: None,
             code: "response_incomplete:content_filter".to_owned(),
             message: "upstream response was refused".to_owned(),
-        });
+        }),
+        ResponsesOutput::Empty if !emitted_output => Some(ResponsesTerminal {
+            kind: ResponsesTerminalKind::Failed,
+            http_status: None,
+            code: "empty_response".to_owned(),
+            message: "upstream response completed without usable output".to_owned(),
+        }),
+        _ => None,
     }
-    if emitted_output || output.into_iter().flatten().any(responses_item_has_output) {
-        return None;
-    }
-    Some(ResponsesTerminal {
-        kind: ResponsesTerminalKind::Failed,
-        http_status: None,
-        code: "empty_response".to_owned(),
-        message: "upstream response completed without usable output".to_owned(),
-    })
 }
 
+/// What the `output` of a whole Responses reply or terminal event holds.
+///
+/// A provider can complete a reply that has a refusal or nothing at all in
+/// it. `Empty` is only a problem if no output was streamed before. A stream
+/// can leave the output of its terminal event empty.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResponsesOutput {
+    /// Visible text, a tool call or another item besides reasoning.
+    Usable,
+    Refused,
+    /// No items, only reasoning or only blank text.
+    Empty,
+}
+
+impl ResponsesOutput {
+    #[must_use]
+    pub fn read(value: &Value) -> Self {
+        let response = value.get("response").unwrap_or(value);
+        let items = response.get("output").and_then(Value::as_array);
+        let items = items.map(Vec::as_slice).unwrap_or_default();
+        let is_refusal = |part: &Value| part.get("type").and_then(Value::as_str) == Some("refusal");
+        let has_refusal = |item: &Value| {
+            let parts = item.get("content").and_then(Value::as_array);
+            parts.is_some_and(|parts| parts.iter().any(is_refusal))
+        };
+        if items.iter().any(has_refusal) {
+            Self::Refused
+        } else if items.iter().any(responses_item_has_output) {
+            Self::Usable
+        } else {
+            Self::Empty
+        }
+    }
+}
+
+/// Whether one finished output item is more than reasoning or blank text.
 #[must_use]
 pub fn responses_item_has_output(item: &Value) -> bool {
     match item.get("type").and_then(Value::as_str) {
@@ -232,7 +249,7 @@ fn responses_error_http_status(value: &Value) -> Option<u16> {
 
 /// Returns the structured error fields from a bare error, event, `detail`, or Response object.
 #[must_use]
-pub fn responses_error_object(value: &Value) -> Option<&serde_json::Map<String, Value>> {
+pub(crate) fn responses_error_object(value: &Value) -> Option<&serde_json::Map<String, Value>> {
     value
         .get("error")
         .and_then(Value::as_object)
@@ -244,7 +261,7 @@ pub fn responses_error_object(value: &Value) -> Option<&serde_json::Map<String, 
 
 /// Borrow a nonempty provider error code. Provider strings are untrusted.
 #[must_use]
-pub fn responses_error_code(value: &Value) -> Option<&str> {
+pub(crate) fn responses_error_code(value: &Value) -> Option<&str> {
     [
         value.pointer("/error/code"),
         value.pointer("/response/error/code"),
@@ -263,7 +280,7 @@ pub fn responses_error_code(value: &Value) -> Option<&str> {
 /// FastAPI/ChatGPT `detail` payloads (`{"detail": "..."}`, object `detail`, or
 /// validation-error arrays).
 #[must_use]
-pub fn responses_error_message(value: &Value) -> Option<&str> {
+pub(crate) fn responses_error_message(value: &Value) -> Option<&str> {
     fn trimmed(candidate: Option<&Value>) -> Option<&str> {
         candidate
             .and_then(Value::as_str)
@@ -294,7 +311,7 @@ pub fn responses_error_message(value: &Value) -> Option<&str> {
 
 /// Recognize key, project and organization spend limits.
 #[must_use]
-pub fn is_openai_spend_limit_code(code: &str) -> bool {
+pub(crate) fn is_openai_spend_limit_code(code: &str) -> bool {
     let code = code.trim();
     code.eq_ignore_ascii_case("api_key_spend_limit_exceeded")
         || code.eq_ignore_ascii_case("project_spend_limit_exceeded")
@@ -303,13 +320,13 @@ pub fn is_openai_spend_limit_code(code: &str) -> bool {
 
 /// Recognize a rate limit scoped to an individual tool call.
 #[must_use]
-pub fn is_openai_tool_rate_limit_code(code: &str) -> bool {
+pub(crate) fn is_openai_tool_rate_limit_code(code: &str) -> bool {
     code.trim().eq_ignore_ascii_case("tool_rate_limit_exceeded")
 }
 
 /// Recognize OpenAI rejection codes for request settings, audio and access controls.
 #[must_use]
-pub fn is_openai_request_rejection_code(code: &str) -> bool {
+pub(crate) fn is_openai_request_rejection_code(code: &str) -> bool {
     matches!(
         code.trim().to_ascii_lowercase().as_str(),
         "access_program_not_enabled"
@@ -328,7 +345,7 @@ pub fn is_openai_request_rejection_code(code: &str) -> bool {
 
 /// Identify invalid requests even when an SSE terminal omits its error type.
 #[must_use]
-fn is_openai_deterministic_client_code(code: &str) -> bool {
+pub(crate) fn is_openai_deterministic_client_code(code: &str) -> bool {
     matches!(
         code.trim().to_ascii_lowercase().as_str(),
         "invalid_request"
@@ -357,7 +374,7 @@ fn is_openai_deterministic_client_code(code: &str) -> bool {
 
 /// Recognize structured request errors in events without an HTTP status.
 #[must_use]
-pub fn is_statusless_request_error(value: &Value) -> bool {
+pub(crate) fn is_statusless_request_error(value: &Value) -> bool {
     let Some(error) = responses_error_object(value) else {
         return false;
     };
@@ -455,7 +472,7 @@ pub fn is_statusless_request_error(value: &Value) -> bool {
 
 /// Return a recognized overload code or a fixed label for an overload message.
 #[must_use]
-pub fn classify_openai_transient_capacity(body: &serde_json::Value) -> Option<String> {
+pub(crate) fn classify_openai_transient_capacity(body: &serde_json::Value) -> Option<String> {
     let code = responses_error_code(body).map(str::to_ascii_lowercase);
     if let Some(code) = code
         && matches!(
@@ -480,7 +497,7 @@ pub fn classify_openai_transient_capacity(body: &serde_json::Value) -> Option<St
 
 /// Match the overload messages used in OpenAI error envelopes.
 #[must_use]
-pub fn is_openai_capacity_shed_message(message: &str) -> bool {
+pub(crate) fn is_openai_capacity_shed_message(message: &str) -> bool {
     let message = message.trim().to_ascii_lowercase();
     message.contains("server is overloaded")
         || message.contains("servers are overloaded")
@@ -489,7 +506,7 @@ pub fn is_openai_capacity_shed_message(message: &str) -> bool {
 
 /// Recognized content-policy outcomes; arbitrary provider error text is excluded.
 #[must_use]
-pub fn is_safety_trigger_code(code: &str) -> bool {
+pub(crate) fn is_safety_trigger_code(code: &str) -> bool {
     let code = code.trim();
     let code = code.strip_prefix("response_incomplete:").unwrap_or(code);
     matches!(

@@ -7,7 +7,7 @@ use crate::{
 };
 
 /// Normalize Chat-compatible providers before either response path projects a terminal.
-pub(super) fn finish_reason(reason: &str) -> IrStopReason {
+pub(crate) fn finish_reason(reason: &str) -> IrStopReason {
     match reason {
         "" | "stop" | "end" | "eos" | "end_turn" | "stop_sequence" | "completed" | "complete" => {
             IrStopReason::EndTurn
@@ -29,7 +29,7 @@ pub(super) fn reconcile_finish(reason: IrStopReason, has_tools: bool) -> IrStopR
     }
 }
 
-pub(super) fn unknown_finish_error() -> Value {
+pub(crate) fn unknown_finish_error() -> Value {
     // Unknown extensions can carry sensitive content.
     json!({"code":"unknown_finish_reason","message":"unrecognized upstream finish reason"})
 }
@@ -141,7 +141,7 @@ impl ChatUsage {
 
 /// Project a Chat choice's failure into a bounded Responses error object.
 #[must_use]
-pub fn chat_choice_error(choice: &Value) -> Option<Value> {
+pub(crate) fn chat_choice_error(choice: &Value) -> Option<Value> {
     let error = choice.get("error").filter(|error| !error.is_null());
     if error.is_none() && choice.get("finish_reason").and_then(Value::as_str) != Some("error") {
         return None;
@@ -176,6 +176,24 @@ pub fn chat_choice_error(choice: &Value) -> Option<Value> {
         json!(&message[..end])
     });
     Some(Value::Object(projected))
+}
+
+/// Whether a response or stream frame reports an unsuccessful end, either
+/// directly or through one of its choices.
+pub(crate) fn reports_failure(value: &Value) -> bool {
+    chat_choice_error(value).is_some()
+        || value
+            .get("choices")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .any(|choice| {
+                chat_choice_error(choice).is_some()
+                    || choice
+                        .get("finish_reason")
+                        .and_then(Value::as_str)
+                        .is_some_and(|reason| finish_reason(reason) == IrStopReason::Failed)
+            })
 }
 
 const MAX_PENDING_WHITESPACE_BYTES: usize = 64;

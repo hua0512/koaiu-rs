@@ -47,7 +47,8 @@
 //! Native conversions share the original [`bytes::Bytes`] when unchanged.
 //! Reasoning replay, Responses metadata repair and optional Chat normalization
 //! can rewrite a native body. Converting between formats can discard optional
-//! fields and orphaned tool results. Strict defaults reject unrepresentable
+//! fields and orphaned tool results. [`RequestTranslation::omissions`] lists
+//! the request controls that were not carried. Strict defaults reject unrepresentable
 //! tool schemas and opaque replay material. See [`RequestOptions`] and
 //! [`ResponseOptions`] for explicit opt-ins. [`decisions`] handles structured Decisions separately.
 //!
@@ -67,6 +68,12 @@ macro_rules! redacted_debug {
     )+};
 }
 
+/// Compile the README and migration examples with the documentation tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+#[doc = include_str!("../MIGRATION.md")]
+struct Guides;
+
 pub mod decisions;
 pub mod diagnostics;
 pub mod dialects;
@@ -74,6 +81,7 @@ mod error;
 mod ir;
 pub mod reasoning;
 pub mod sse;
+pub mod terminal;
 pub mod tools;
 pub mod translate;
 pub mod web_search;
@@ -81,7 +89,8 @@ pub mod web_search;
 pub use error::{DialectError, Result};
 pub use koaiu_protocol::Dialect;
 pub use translate::{
-    DialectPair, RequestOptions, RequestTranslation, ResponseOptions, ResponseTranslator,
+    DialectPair, ModelFacts, RequestOptions, RequestTranslation, ResponseOptions,
+    ResponseTranslator,
 };
 
 struct CountingWriter(usize);

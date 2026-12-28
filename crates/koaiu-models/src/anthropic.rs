@@ -2,7 +2,10 @@
 
 use std::borrow::Cow;
 
-use crate::ingress::{canonicalize_ingress_model, final_model_segment};
+use crate::{
+    EffortFit, NativeLimits,
+    ingress::{canonicalize_ingress_model, final_model_segment},
+};
 
 /// Effort levels accepted by profiled Claude models (`output_config.effort`).
 const PROFILED_EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
@@ -292,16 +295,6 @@ pub fn resolve_alias(model: &str) -> &str {
     }
 }
 
-/// Normalizes a Claude `output_config.effort` label against the native profile.
-#[must_use]
-pub fn normalize_output_effort(raw: &str) -> Option<&'static str> {
-    let trimmed = raw.trim();
-    PROFILED_EFFORT_LEVELS
-        .iter()
-        .copied()
-        .find(|level| level.eq_ignore_ascii_case(trimmed))
-}
-
 fn strip_prefix_ignore_ascii_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
     let head = value.get(..prefix.len())?;
     if head.eq_ignore_ascii_case(prefix) {
@@ -426,13 +419,6 @@ fn find_profiled_entry(model: &str) -> Option<&'static ClaudeModelEntry> {
     find_catalog_entry(model).filter(|entry| entry.profile.is_some())
 }
 
-/// Published Claude identities with a local model profile, including verified aliases.
-/// Recognizing a published Bedrock ID does not select or grant that surface.
-#[must_use]
-pub fn canonical_profiled_model(model: &str) -> Option<&'static str> {
-    find_profiled_entry(model).map(|entry| entry.id)
-}
-
 /// Canonical model identifier across first-party, Bedrock,
 /// and Vertex (`@YYYYMMDD` / resource-path) Claude model spellings.
 #[must_use]
@@ -459,12 +445,15 @@ pub fn vertex_availability(model: &str) -> ClaudeVertexAvailability {
     )
 }
 
-/// Documented native context window for Claude models, including dated and
-/// Bedrock-suffixed identities.
-///
-/// Native Claude context windows cap the complete prompt, including cache,
-/// system instructions, images, documents, and function-tool definitions.
-#[must_use]
-pub fn context_window(model: &str) -> Option<u64> {
-    find_catalog_entry(model).and_then(|entry| entry.context_window)
+pub(crate) fn limits(model: &str) -> Option<NativeLimits> {
+    let entry = find_catalog_entry(model)?;
+    Some(NativeLimits::new(
+        entry.context_window,
+        entry.profile.map(|profile| profile.max_output_tokens),
+    ))
+}
+
+pub(crate) fn effort(model: &str, label: &str) -> Option<EffortFit> {
+    let profile = profile(model)?;
+    Some(EffortFit::from_levels(label, profile.effort_levels))
 }

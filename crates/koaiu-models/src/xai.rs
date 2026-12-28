@@ -1,6 +1,6 @@
 //! xAI Grok model catalog, aliases, modalities, and wire contracts.
 
-use crate::image::ImageAction;
+use crate::{EffortFit, image::ImageAction};
 
 /// Fast-tier Grok identifiers including provider-qualified spellings.
 pub const FAST_REFERENCE_MODELS: [&str; 4] = [
@@ -247,36 +247,6 @@ pub fn profile(model: &str) -> Option<GrokModelProfile> {
     find_entry(model).map(|entry| entry.profile)
 }
 
-/// Normalizes reasoning effort labels rejected by xAI Grok models (`minimal` ->
-/// `low`, `max`/`ultra` -> `high`, and `xhigh`/`extrahigh`/`extra_high`/`extra-high`
-/// clamped to `high` when `!supports_xhigh_reasoning_effort` or canonicalized to
-/// `xhigh` otherwise). Returns `None` when no rewrite applies.
-#[must_use]
-pub fn normalize_reasoning_effort(model: &str, raw: &str) -> Option<&'static str> {
-    let profile = profile(model);
-    if profile.is_none() && !is_grok_model(model) {
-        return None;
-    }
-    let trimmed = raw.trim();
-    if trimmed.eq_ignore_ascii_case("minimal") {
-        return Some("low");
-    }
-    if trimmed.eq_ignore_ascii_case("max") || trimmed.eq_ignore_ascii_case("ultra") {
-        return Some("high");
-    }
-    let supports_xhigh = profile.is_none_or(|p| p.supports_xhigh_reasoning_effort);
-    if trimmed.eq_ignore_ascii_case("xhigh") {
-        return (!supports_xhigh).then_some("high");
-    }
-    if trimmed.eq_ignore_ascii_case("extrahigh")
-        || trimmed.eq_ignore_ascii_case("extra_high")
-        || trimmed.eq_ignore_ascii_case("extra-high")
-    {
-        return Some(if supports_xhigh { "xhigh" } else { "high" });
-    }
-    None
-}
-
 /// Whether a model name is attempting to address the Grok catalog.
 #[must_use]
 pub fn is_grok_model(model: &str) -> bool {
@@ -332,4 +302,25 @@ pub fn is_verified_edit_image_model(model: &str) -> bool {
 #[must_use]
 pub fn is_video_model(model: &str) -> bool {
     find_entry(model).is_some_and(|entry| entry.profile.modality == GrokModality::Video)
+}
+
+/// Grok rejects `minimal` and `max`. Whether a model takes `xhigh` is only
+/// known from its profile.
+pub(crate) fn effort(model: &str, label: &str) -> Option<EffortFit> {
+    let profile = profile(model);
+    if profile.is_none() && !is_grok_model(model) {
+        return None;
+    }
+    if profile.is_some_and(|p| p.rejects_reasoning || p.modality != GrokModality::Text) {
+        return Some(EffortFit::Unsupported);
+    }
+    let level = match label {
+        "minimal" | "low" => "low",
+        "medium" => "medium",
+        "high" | "max" | "ultra" => "high",
+        "xhigh" if profile.is_some_and(|p| !p.supports_xhigh_reasoning_effort) => "high",
+        "xhigh" => "xhigh",
+        _ => return Some(EffortFit::Unknown),
+    };
+    Some(EffortFit::from_rule(label, level, profile.is_some()))
 }

@@ -4,6 +4,10 @@
 //! All IR types are pure in-memory Rust structures (`pub(crate)`) with no
 //! wire serialization; equal-dialect paths bypass the IR completely.
 
+pub(crate) mod controls;
+pub(crate) mod facts;
+pub(crate) mod joined_text;
+pub(crate) mod reply;
 pub(crate) mod return_context;
 pub(crate) mod stream;
 pub(crate) mod tool_catalog;
@@ -20,7 +24,7 @@ pub(crate) use return_context::{
     TOOL_SEARCH_PROXY_SCHEMA, extract_custom_tool_call_input, flatten_namespace_tool_name,
     restored_tool_output_item, sanitize_anthropic_tool_id, sanitize_chat_tool_id,
 };
-pub(crate) use return_context::{RestoredResponsesTool, ReturnContext};
+pub(crate) use return_context::{CallIds, RestoredResponsesTool, ReturnContext};
 
 /// Prefix used to encode `is_error == true` tool results on wire protocols
 /// that lack a native boolean error flag (OpenAI Responses, Chat, Gemini).
@@ -58,6 +62,7 @@ pub struct RequestOptions {
     pub(crate) model_override: Option<String>,
     pub(crate) stream_override: Option<bool>,
     pub(crate) auto_anthropic_cache_control: bool,
+    pub(crate) model_facts: facts::ModelFacts,
     reasoning_loss: ReasoningLoss,
     pub(crate) permissive_tool_schema: bool,
     pub(crate) resolved_gemini_signatures: HashMap<String, String>,
@@ -72,6 +77,7 @@ impl Default for RequestOptions {
             model_override: None,
             stream_override: None,
             auto_anthropic_cache_control: false,
+            model_facts: facts::ModelFacts::default(),
             reasoning_loss: ReasoningLoss::Reject,
             permissive_tool_schema: false,
             resolved_gemini_signatures: HashMap::new(),
@@ -86,6 +92,14 @@ impl RequestOptions {
     #[must_use]
     pub fn with_model(mut self, model: impl Into<String>) -> Self {
         self.model_override = Some(model.into());
+        self
+    }
+
+    /// State what you know about the upstream model and its name does not
+    /// tell, for example behind an alias.
+    #[must_use]
+    pub fn with_model_facts(mut self, facts: facts::ModelFacts) -> Self {
+        self.model_facts = facts;
         self
     }
 
@@ -195,6 +209,8 @@ pub(crate) struct IrRequest {
     pub stream: Option<bool>,
     pub extra_controls: IrExtraControls,
     pub web_search: Option<IrWebSearch>,
+    /// Controls set by the client, listed before any of them are adapted.
+    pub requested: controls::RequestedControls,
 }
 
 /// Present only when the decoded request declared at least one web search tool.
@@ -712,6 +728,13 @@ pub(crate) enum IrStopReason {
     Failed,
 }
 
+impl IrStopReason {
+    /// Whether the reply can end in the middle of a tool call.
+    pub(crate) fn stops_early(self) -> bool {
+        matches!(self, Self::MaxTokens | Self::ContentFilter | Self::Failed)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct IrTerminalError {
     pub code: String,
@@ -742,6 +765,8 @@ pub(crate) enum IrOutputItem {
         id: Option<String>,
         query: Option<String>,
         hits: Vec<IrWebSearchHit>,
+        /// There is no result, because of an error or because the reply ended.
+        failed: bool,
         rendered_text: Option<String>,
     },
 }

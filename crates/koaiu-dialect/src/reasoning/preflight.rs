@@ -1,85 +1,26 @@
-//! Deterministic cleaning of replay fields before encoding.
+//! Remove replay state that the host does not vouch for.
 //!
-//! The caller decides which signed material is trusted. The cleaners apply
-//! that decision to each carrier and preserve unrelated conversation content.
-//! They do not authenticate signatures or decide whether to retry.
+//! Each function applies the host's decision to the carriers of one format
+//! and preserves unrelated conversation content. They return how many carriers
+//! they removed. A removed signature keeps the call or text it belonged to,
+//! except where the format links the two.
 
-use serde_json::{Value, json};
+use std::ops::ControlFlow;
 
-use crate::Dialect;
+use serde_json::{Map, Value, json};
 
 use super::{
-    GEMINI_SIG_KEYS, SKIP_THOUGHT_SIGNATURE, anthropic_redacted_material,
-    decode_anthropic_thinking_signature, decode_gemini_signature,
-    decode_responses_encrypted_carrier, gemini_material, is_chat_gemini_text_sig_entry,
-    needs_origin, nested_responses_encrypted_field, requires_origin,
-    responses_encrypted_function_args_value,
+    GEMINI_SIG_KEYS, ReplayMaterialRef, SKIP_THOUGHT_SIGNATURE,
+    decode_anthropic_thinking_signature_ref, decode_gemini_signature,
+    decode_responses_encrypted_carrier_ref, nested_responses_encrypted_field, request::ReplayTrust,
 };
+use crate::Result;
 
-/// Checks decoded fields that the cleaners can mutate. Escaped keys are already
-/// resolved, and large text, image and tool argument values need no byte scan.
-#[must_use]
-pub fn request_may_need_cleaning(body: &Value, dialect: Dialect, strip_item_ids: bool) -> bool {
-    use super::{array_items, gemini_request_parts};
-
-    fn signed_id(id: Option<&Value>) -> bool {
-        id.and_then(Value::as_str)
-            .is_some_and(|id| id.contains(super::chat_gemini::CHAT_GEMINI_SIG_MARK))
-    }
-
-    match dialect {
-        Dialect::OpenAiResponses => array_items(body.get("input"))
-            .filter_map(Value::as_object)
-            .any(|item| {
-                item.keys().any(|key| match key.as_str() {
-                    "encrypted_content"
-                    | "encrypted_function_args"
-                    | "thought_signature"
-                    | "reasoning_details" => true,
-                    "id" | "status" => strip_item_ids,
-                    _ => false,
-                }) || nested_responses_encrypted_field(item.get("type").and_then(Value::as_str))
-                    .is_some_and(|(array_field, _)| {
-                        array_items(item.get(array_field)).any(|part| {
-                            part.get("type").and_then(Value::as_str) == Some("encrypted_content")
-                                && part.get("encrypted_content").is_some()
-                        })
-                    })
-            }),
-        Dialect::OpenAiChatCompletions => array_items(body.get("messages")).any(|message| {
-            message.get("reasoning_details").is_some()
-                || signed_id(message.get("tool_call_id"))
-                || array_items(message.get("tool_calls"))
-                    .any(|call| signed_id(call.get("id")) || call.get("extra_content").is_some())
-        }),
-        Dialect::AnthropicMessages => array_items(body.get("messages")).any(|message| {
-            message.get("reasoning_details").is_some()
-                || array_items(message.get("content")).any(|block| {
-                    block.get("reasoning_details").is_some()
-                        || block.get("signature").is_some()
-                        || block.get("thought_signature").is_some()
-                        || block.get("type").and_then(Value::as_str) == Some("redacted_thinking")
-                })
-        }),
-        Dialect::GeminiGenerateContent => gemini_request_parts(body)
-            .any(|part| GEMINI_SIG_KEYS.iter().any(|key| part.get(*key).is_some())),
-        _ => false,
-    }
-}
-
-/// Whether a Gemini / Vertex HTTP 400 response rejected a thought signature
-/// (`"Invalid thought signature"` or `"Corrupted thought signature"`).
-#[must_use]
-pub fn is_gemini_thought_signature_refusal(body_text: &str) -> bool {
-    let lower = body_text.to_ascii_lowercase();
-    lower.contains("invalid thought signature") || lower.contains("corrupted thought signature")
-}
-
-fn is_gemini_function_call_part(object: &serde_json::Map<String, Value>) -> bool {
+fn is_gemini_function_call_part(object: &Map<String, Value>) -> bool {
     object.contains_key("functionCall") || object.contains_key("function_call")
 }
 
-fn is_empty_thought_shell(object: &serde_json::Map<String, Value>) -> bool {
+fn is_empty_thought_shell(object: &Map<String, Value>) -> bool {
     !GEMINI_SIG_KEYS.iter().any(|key| object.contains_key(*key))
         && object.get("thought").and_then(Value::as_bool) == Some(true)
         && object
@@ -103,7 +44,7 @@ fn for_each_gemini_contents_mut(body: &mut Value, mut visit: impl FnMut(&mut [Va
     }
 }
 
-fn set_skip_thought_signature(object: &mut serde_json::Map<String, Value>) -> bool {
+fn set_skip_thought_signature(object: &mut Map<String, Value>) -> bool {
     let mut changed = object.remove("thought_signature").is_some();
     if object.get("thoughtSignature").and_then(Value::as_str) != Some(SKIP_THOUGHT_SIGNATURE) {
         object.insert(
@@ -115,7 +56,7 @@ fn set_skip_thought_signature(object: &mut serde_json::Map<String, Value>) -> bo
     changed
 }
 
-fn remove_all_gemini_sig_keys(object: &mut serde_json::Map<String, Value>) -> bool {
+fn remove_all_gemini_sig_keys(object: &mut Map<String, Value>) -> bool {
     let mut removed = false;
     for key in GEMINI_SIG_KEYS {
         if object.remove(key).is_some() {
@@ -162,33 +103,25 @@ pub fn strip_gemini_thought_signatures(body: &mut Value) -> bool {
     changed
 }
 
-/// Outcome of [`clean_foreign_gemini_thought_signatures`].
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct GeminiCleanReport {
-    pub cleaned: usize,
-    pub mutated: bool,
+/// What [`clean_gemini`] did. Removing a redundant bypass sentinel changes
+/// the body without counting as a removed signature.
+#[derive(Default)]
+pub(super) struct GeminiCleaning {
+    pub(super) cleaned: usize,
+    pub(super) mutated: bool,
 }
 
-/// Rewrites or strips every Gemini `thoughtSignature` / `thought_signature`
-/// that `keep_material` does not accept across both top-level `contents` and
-/// wrapped `request.contents`.
+/// Remove every `thoughtSignature` / `thought_signature` that the host does
+/// not vouch for, in top-level `contents` and wrapped `request.contents`.
 ///
-/// Per Gemini's parallel function-calling contract only the first
-/// `functionCall` / `function_call` of a model turn carries a signature: when
-/// foreign call signatures are cleaned and the first call carries no valid
-/// signature it receives [`SKIP_THOUGHT_SIGNATURE`], while later parallel calls
-/// lose any signature (including redundant bypass sentinels, which mark
-/// `mutated` without inflating `cleaned`). Signatures on non-call parts and
-/// non-model turns are stripped, and an empty `thought` shell left behind is
-/// dropped. Google's bypass sentinel is always allowed on the first call and on
-/// non-call parts and never counts as cleaned.
-#[must_use]
-pub fn clean_foreign_gemini_thought_signatures(
-    body: &mut Value,
-    keep_material: &mut dyn FnMut(&Value) -> bool,
-) -> GeminiCleanReport {
-    let mut report = GeminiCleanReport::default();
-    let mut keep_signature = |sig: &str| keep_material(&gemini_material(sig));
+/// Only the first call of a model turn carries a signature. When a foreign
+/// call signature is removed and the first call has no usable one, it receives
+/// [`SKIP_THOUGHT_SIGNATURE`], and later parallel calls lose any signature.
+/// An empty `thought` shell left behind is dropped. Google's bypass sentinel
+/// stays on the first call and on other parts.
+pub(super) fn clean_gemini(body: &mut Value, trust: &mut ReplayTrust<'_>) -> GeminiCleaning {
+    let mut report = GeminiCleaning::default();
+    let mut keep_signature = |sig: &str| trust.keeps(&ReplayMaterialRef::GeminiSignature(sig));
     for_each_gemini_contents_mut(body, |contents| {
         for content in contents {
             let is_model = content.get("role").and_then(Value::as_str) == Some("model");
@@ -262,9 +195,9 @@ pub fn clean_foreign_gemini_thought_signatures(
 }
 
 fn clean_first_model_call_signatures(
-    object: &mut serde_json::Map<String, Value>,
+    object: &mut Map<String, Value>,
     keep_signature: &mut impl FnMut(&str) -> bool,
-    report: &mut GeminiCleanReport,
+    report: &mut GeminiCleaning,
 ) -> (bool, bool) {
     let mut kept_owned_key: Option<&str> = None;
     let mut kept_sentinel_key: Option<&str> = None;
@@ -317,9 +250,9 @@ fn clean_first_model_call_signatures(
 }
 
 fn clean_parallel_model_call_signatures(
-    object: &mut serde_json::Map<String, Value>,
+    object: &mut Map<String, Value>,
     keep_signature: &mut impl FnMut(&str) -> bool,
-    report: &mut GeminiCleanReport,
+    report: &mut GeminiCleaning,
 ) -> bool {
     let mut removed_foreign = false;
     for key in GEMINI_SIG_KEYS {
@@ -343,106 +276,107 @@ fn clean_parallel_model_call_signatures(
     removed_foreign
 }
 
-/// Checks whether an encoded `thought_signature` carried on an Anthropic
-/// `tool_use` block or Responses tool-call item should be retained.
-fn keep_encoded_gemini_call_signature(
-    encoded: &str,
-    keep_material: &mut dyn FnMut(&Value) -> bool,
-) -> bool {
+/// Whether an encoded signature on a Messages `tool_use` block or a Responses
+/// call item can stay.
+fn keeps_call_signature(encoded: &str, trust: &mut ReplayTrust<'_>) -> bool {
     if encoded == SKIP_THOUGHT_SIGNATURE {
         return true;
     }
     match decode_gemini_signature(encoded) {
-        Ok(Some(signature)) if signature == SKIP_THOUGHT_SIGNATURE => true,
         Ok(Some(signature)) => {
-            let material = gemini_material(&signature);
-            !needs_origin(&material) || keep_material(&material)
+            signature == SKIP_THOUGHT_SIGNATURE
+                || trust.keeps(&ReplayMaterialRef::GeminiSignature(&signature))
         }
         Ok(None) | Err(_) => false,
     }
 }
 
-/// Drops Anthropic thinking carriers that `keep_material` does not accept.
-///
-/// Scans all `messages[]` regardless of role so foreign `thinking` blocks
-/// (native or encoded signature), `redacted_thinking` blocks, and
-/// `tool_use.thought_signature` fields are removed while visible text, tool
-/// arguments, and the tool calls themselves stay intact. Google's bypass
-/// sentinel never needs origin proof and is kept. An empty placeholder text
-/// block is inserted only when an `"assistant"` turn becomes empty.
-///
-/// Returns the number of removed blocks or stripped signatures.
-#[must_use]
-pub fn clean_foreign_anthropic_thinking(
-    body: &mut Value,
-    keep_material: &mut dyn FnMut(&Value) -> bool,
-) -> usize {
+/// A malformed carrier belongs to nobody. The bypass sentinel needs no proof.
+fn keeps_carrier(
+    decoded: Result<Option<ReplayMaterialRef<'_>>>,
+    trust: &mut ReplayTrust<'_>,
+) -> bool {
+    match decoded {
+        Ok(Some(material)) => trust.keeps(&material),
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
+/// Remove foreign entries of `reasoning_details` and the field once it is
+/// empty. Plain text needs no proof and stays.
+fn clean_details(object: &mut Map<String, Value>, trust: &mut ReplayTrust<'_>) -> usize {
+    let mut keeps = |entry: &Value| trust.keeps(&ReplayMaterialRef::Borrowed(entry));
+    let (removed, is_empty) = match object.get_mut("reasoning_details") {
+        Some(Value::Array(details)) => {
+            let before = details.len();
+            details.retain(&mut keeps);
+            (before - details.len(), details.is_empty())
+        }
+        Some(value) => (usize::from(!keeps(value)), true),
+        None => (0, false),
+    };
+    if removed > 0 && is_empty {
+        object.remove("reasoning_details");
+    }
+    removed
+}
+
+/// Remove foreign `reasoning_details` entries from Chat messages.
+pub(super) fn clean_chat_details(body: &mut Value, trust: &mut ReplayTrust<'_>) -> usize {
+    let messages = body.get_mut("messages").and_then(Value::as_array_mut);
+    let messages = messages.into_iter().flatten();
+    messages
+        .filter_map(Value::as_object_mut)
+        .map(|message| clean_details(message, trust))
+        .sum()
+}
+
+/// Remove foreign `thinking` and `redacted_thinking` blocks and the Gemini
+/// signatures of `tool_use` blocks. A thinking signature covers its text, so
+/// the block goes with it. An assistant turn that becomes empty gets a
+/// placeholder, because Messages rejects empty content.
+pub(super) fn clean_messages(body: &mut Value, trust: &mut ReplayTrust<'_>) -> usize {
     let mut cleaned = 0;
-    for message in body
-        .get_mut("messages")
-        .and_then(Value::as_array_mut)
-        .into_iter()
-        .flatten()
-    {
+    let messages = body.get_mut("messages").and_then(Value::as_array_mut);
+    for message in messages.into_iter().flatten() {
         let is_assistant = message.get("role").and_then(Value::as_str) == Some("assistant");
         let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut) else {
             continue;
         };
         let before = blocks.len();
-        blocks.retain_mut(|block| match block.get("type").and_then(Value::as_str) {
-            Some("thinking") => {
-                let Some(signature) = block
-                    .get("signature")
-                    .and_then(Value::as_str)
+        blocks.retain_mut(|block| {
+            let Some(object) = block.as_object_mut() else {
+                return true;
+            };
+            let text = |key: &str| object.get(key).and_then(Value::as_str);
+            let is_kept = match text("type") {
+                Some("thinking") => text("signature")
                     .filter(|signature| !signature.is_empty())
-                else {
+                    .is_none_or(|signature| {
+                        keeps_carrier(decode_anthropic_thinking_signature_ref(signature), trust)
+                    }),
+                Some("redacted_thinking") => {
+                    let data = text("data").unwrap_or_default();
+                    trust.keeps(&ReplayMaterialRef::AnthropicRedactedThinking(data))
+                }
+                Some("tool_use") => {
+                    let signature = text("thought_signature").filter(|text| !text.is_empty());
+                    if signature.is_some_and(|encoded| !keeps_call_signature(encoded, trust)) {
+                        object.remove("thought_signature");
+                        cleaned += 1;
+                    }
                     return true;
-                };
-                let keep = match decode_anthropic_thinking_signature(signature) {
-                    Ok(Some(material)) => !needs_origin(&material) || keep_material(&material),
-                    Ok(None) => true,
-                    Err(_) => false,
-                };
-                if keep {
-                    true
-                } else {
-                    cleaned += 1;
-                    false
                 }
+                _ => return true,
+            };
+            if !is_kept {
+                cleaned += 1;
+                return false;
             }
-            Some("redacted_thinking") => {
-                let data = block
-                    .get("data")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                if keep_material(&anthropic_redacted_material(data)) {
-                    true
-                } else {
-                    cleaned += 1;
-                    false
-                }
-            }
-            Some("tool_use") => {
-                let Some(encoded) = block
-                    .get("thought_signature")
-                    .and_then(Value::as_str)
-                    .filter(|encoded| !encoded.is_empty())
-                else {
-                    return true;
-                };
-                if !keep_encoded_gemini_call_signature(encoded, keep_material) {
-                    block
-                        .as_object_mut()
-                        .expect("tool_use is an object")
-                        .remove("thought_signature");
-                    cleaned += 1;
-                }
-                true
-            }
-            _ => true,
+            cleaned += clean_details(object, trust);
+            true
         });
-        // An assistant turn must never reach Anthropic as an empty `content: []`;
-        // keep strict user/assistant alternation with a visible placeholder.
         if is_assistant && blocks.len() != before && blocks.is_empty() {
             blocks.push(json!({"type": "text", "text": "(assistant content removed)"}));
         }
@@ -466,149 +400,108 @@ fn has_plaintext_summary(value: Option<&Value>) -> bool {
     }
 }
 
-/// Outcome of [`clean_foreign_responses_artifacts`].
-#[derive(Clone, Default, Eq, PartialEq)]
-pub struct ResponsesPreflightCleanReport {
-    /// Encrypted carriers or call signatures stripped from the input.
-    pub cleaned_encrypted: usize,
-    /// Provider-issued `id` / `status` fields stripped from input items.
-    pub cleaned_item_ids: usize,
-    /// An encrypted compaction item lacks a plaintext summary for reconstruction.
-    pub unreconstructable_compaction: bool,
-    /// Opaque material retained for the caller to identify the original issuer.
-    pub unreconstructable_compaction_material: Option<Value>,
+/// A compaction without a plaintext summary is the only form of the history
+/// that it replaced. Only its issuer can read it.
+fn is_only_in_compaction(item: &Map<String, Value>) -> bool {
+    matches!(
+        item.get("type").and_then(Value::as_str),
+        Some("compaction" | "compaction_summary" | "context_compaction")
+    ) && !has_plaintext_summary(item.get("summary").or_else(|| item.get("summary_text")))
 }
 
-/// Cleans Responses replay artifacts that `keep_material` does not accept.
-///
-/// Foreign `reasoning.encrypted_content` is dropped together with its item when
-/// no plaintext summary survives; compaction items are stripped to their
-/// plaintext summary or, when none exists, reported as unreconstructable so the
-/// caller can fail closed. Foreign call signatures lose only the signature.
-/// With `strip_item_ids`, provider-issued item `id` / `status` fields are
-/// removed while `call_id` links and `item_reference.id` stay untouched.
-///
-/// Returns counts of what changed; the body mutation is deterministic.
-#[must_use]
-pub fn clean_foreign_responses_artifacts(
-    body: &mut Value,
-    keep_material: &mut dyn FnMut(&Value) -> bool,
-    strip_item_ids: bool,
-) -> ResponsesPreflightCleanReport {
-    let mut report = ResponsesPreflightCleanReport::default();
-    let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else {
-        return report;
-    };
-    // Compact in one pass. Stop inspecting the remaining history at the first
-    // unresolvable compaction so its material is the one reported to the caller.
-    items.retain_mut(|item| {
-        if report.unreconstructable_compaction {
-            return true;
+/// The first compaction that the host does not vouch for and that nothing
+/// else can replace, with its material if the carrier is readable.
+pub(super) fn unrecoverable_compaction(
+    body: &Value,
+    trust: &mut ReplayTrust<'_>,
+) -> Option<Option<Value>> {
+    let items = body.get("input").and_then(Value::as_array)?;
+    items.iter().find_map(|item| {
+        let item = item
+            .as_object()
+            .filter(|item| is_only_in_compaction(item))?;
+        let text = |key: &str| item.get(key).and_then(Value::as_str);
+        let encrypted = text("encrypted_content").filter(|text| !text.is_empty())?;
+        match decode_responses_encrypted_carrier_ref(text("type")?, encrypted) {
+            Ok(Some(material)) => (!trust.keeps(&material)).then(|| Some(material.into_value())),
+            Ok(None) => None,
+            Err(_) => Some(None),
         }
+    })
+}
+
+/// Remove foreign encrypted content and call signatures from `input`.
+///
+/// An item that has a plaintext summary keeps it. A reasoning item without
+/// one is dropped. Tool outputs keep their `call_id` even when all of their
+/// content was encrypted. Check [`unrecoverable_compaction`] first. This
+/// function does not ask about those items again.
+pub(super) fn clean_responses(body: &mut Value, trust: &mut ReplayTrust<'_>) -> usize {
+    let mut cleaned = 0;
+    let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else {
+        return cleaned;
+    };
+    items.retain_mut(|item| {
         let Some(object) = item.as_object_mut() else {
             return true;
         };
-        let kind = object
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
-        let is_reference = kind == "item_reference";
-        let remove_signature = matches!(
-            kind,
+        let kind = object.get("type").and_then(Value::as_str);
+        let kind = kind.unwrap_or("unknown").to_owned();
+        let text = |key: &str| {
+            let text = object.get(key).and_then(Value::as_str);
+            text.filter(|text| !text.is_empty())
+        };
+        let is_call = matches!(
+            kind.as_str(),
             "function_call" | "custom_tool_call" | "tool_search_call"
-        ) && object
-            .get("thought_signature")
-            .and_then(Value::as_str)
-            .is_some_and(|sig| {
-                !sig.is_empty() && !keep_encoded_gemini_call_signature(sig, keep_material)
+        );
+        let remove_signature = is_call
+            && text("thought_signature")
+                .is_some_and(|signature| !keeps_call_signature(signature, trust));
+        let remove_encrypted = !is_only_in_compaction(object)
+            && text("encrypted_content").is_some_and(|encrypted| {
+                !keeps_carrier(
+                    decode_responses_encrypted_carrier_ref(&kind, encrypted),
+                    trust,
+                )
             });
-        let mut remove_encrypted = false;
-        if let Some(encrypted) = object
-            .get("encrypted_content")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
+        if remove_encrypted && kind == "reasoning" && !has_plaintext_summary(object.get("summary"))
         {
-            let (keep, material) = match decode_responses_encrypted_carrier(kind, encrypted) {
-                Ok(Some(material)) => (
-                    !needs_origin(&material) || keep_material(&material),
-                    Some(material),
-                ),
-                Ok(None) => (true, None),
-                Err(_) => (false, None),
-            };
-            if !keep {
-                match kind {
-                    "compaction" | "compaction_summary" | "context_compaction"
-                        if !has_plaintext_summary(
-                            object.get("summary").or_else(|| object.get("summary_text")),
-                        ) =>
-                    {
-                        report.unreconstructable_compaction = true;
-                        report.unreconstructable_compaction_material = material;
-                        return true;
-                    }
-                    "reasoning" if !has_plaintext_summary(object.get("summary")) => {
-                        report.cleaned_encrypted += 1;
-                        return false;
-                    }
-                    _ => remove_encrypted = true,
-                }
-            }
-        }
-        let is_agent_message = kind == "agent_message";
-        let nested_field = nested_responses_encrypted_field(Some(kind));
-        let remove_args = object
-            .get("encrypted_function_args")
-            .and_then(Value::as_str)
-            .is_some_and(|args| {
-                !args.is_empty()
-                    && !keep_material(&responses_encrypted_function_args_value(kind, args))
-            });
-        let mut drop_empty_agent_message = false;
-        let mut empty_tool_output_field: Option<&'static str> = None;
-        if let Some((array_field, part_item_type)) = nested_field
-            && let Some(Value::Array(parts)) = object.get_mut(array_field)
-        {
-            let had_parts = !parts.is_empty();
-            let mut removed_any = false;
-            parts.retain(|part| {
-                if part.get("type").and_then(Value::as_str) != Some("encrypted_content") {
-                    return true;
-                }
-                let Some(encoded) = part
-                    .get("encrypted_content")
-                    .and_then(Value::as_str)
-                    .filter(|encoded| !encoded.is_empty())
-                else {
-                    return true;
-                };
-                let keep = match decode_responses_encrypted_carrier(part_item_type, encoded) {
-                    Ok(Some(material)) => !needs_origin(&material) || keep_material(&material),
-                    Ok(None) => true,
-                    Err(_) => false,
-                };
-                if keep {
-                    true
-                } else {
-                    report.cleaned_encrypted += 1;
-                    removed_any = true;
-                    false
-                }
-            });
-            if removed_any && had_parts && parts.is_empty() {
-                if is_agent_message {
-                    drop_empty_agent_message = true;
-                } else {
-                    // Tool outputs stay paired with their preceding `call_id`.
-                    empty_tool_output_field = Some(array_field);
-                }
-            }
-        }
-        if drop_empty_agent_message {
+            cleaned += 1;
             return false;
         }
-        if let Some(array_field) = empty_tool_output_field {
-            object.insert(array_field.to_owned(), Value::String(String::new()));
+        let remove_args = text("encrypted_function_args").is_some_and(|args| {
+            !trust.keeps(&ReplayMaterialRef::ResponsesEncryptedFunctionArgs {
+                item_type: &kind,
+                encrypted_function_args: args,
+            })
+        });
+        if let Some((field, part_type)) = nested_responses_encrypted_field(Some(&kind))
+            && let Some(Value::Array(parts)) = object.get_mut(field)
+        {
+            let before = parts.len();
+            parts.retain(|part| {
+                let encoded = part.get("encrypted_content").and_then(Value::as_str);
+                let is_encrypted =
+                    part.get("type").and_then(Value::as_str) == Some("encrypted_content");
+                encoded
+                    .filter(|encoded| is_encrypted && !encoded.is_empty())
+                    .is_none_or(|encoded| {
+                        keeps_carrier(
+                            decode_responses_encrypted_carrier_ref(part_type, encoded),
+                            trust,
+                        )
+                    })
+            });
+            let removed = before - parts.len();
+            cleaned += removed;
+            if removed > 0 && parts.is_empty() {
+                if kind == "agent_message" {
+                    return false;
+                }
+                // Tool outputs stay paired with their preceding `call_id`.
+                object.insert(field.to_owned(), Value::String(String::new()));
+            }
         }
         for (remove, field) in [
             (remove_signature, "thought_signature"),
@@ -617,115 +510,47 @@ pub fn clean_foreign_responses_artifacts(
         ] {
             if remove {
                 object.remove(field);
-                report.cleaned_encrypted += 1;
+                cleaned += 1;
             }
         }
-        if strip_item_ids {
-            let removed_id = !is_reference && object.remove("id").is_some();
-            let removed_status = object.remove("status").is_some();
-            if removed_id || removed_status {
-                report.cleaned_item_ids += 1;
-            }
+        if kind == "reasoning" {
+            cleaned += clean_details(object, trust);
         }
         true
     });
-    report
-}
-
-/// Visits encrypted compaction items that carry no plaintext summary in a
-/// Responses request without allocating a `Vec<Value>`.
-pub fn visit_unreconstructable_compaction_materials<B>(
-    body: &Value,
-    mut visit: impl FnMut(super::ReplayMaterialRef<'_>) -> std::ops::ControlFlow<B>,
-) -> std::ops::ControlFlow<B> {
-    for item in body
-        .get("input")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let Some(item_type) = item.get("type").and_then(Value::as_str).filter(|kind| {
-            matches!(
-                *kind,
-                "compaction" | "compaction_summary" | "context_compaction"
-            )
-        }) else {
-            continue;
-        };
-        let Some(encrypted) = item
-            .get("encrypted_content")
-            .and_then(Value::as_str)
-            .filter(|encrypted| !encrypted.is_empty())
-        else {
-            continue;
-        };
-        if has_plaintext_summary(item.get("summary").or_else(|| item.get("summary_text"))) {
-            continue;
-        }
-        if let Ok(Some(material)) =
-            super::decode_responses_encrypted_carrier_ref(item_type, encrypted)
-        {
-            visit(material)?;
-        }
-    }
-    std::ops::ControlFlow::Continue(())
-}
-
-/// Drops Compatible Chat `reasoning_details` entries that carry provider-bound
-/// material `keep_material` does not accept, across all `messages[]` regardless
-/// of role and for both array and non-array `reasoning_details` shapes.
-///
-/// Plaintext and `google-gemini-v1` text-signature carriers survive this pass.
-/// For Gemini signatures use [`super::clean_foreign_chat_gemini_signatures`].
-/// When every entry is removed the `reasoning_details` key is removed too.
-///
-/// Returns the number of removed entries.
-#[must_use]
-pub fn clean_foreign_compatible_reasoning(
-    body: &mut Value,
-    keep_material: &mut dyn FnMut(&Value) -> bool,
-) -> usize {
-    let mut cleaned = 0;
-    for message in body
-        .get_mut("messages")
-        .and_then(Value::as_array_mut)
-        .into_iter()
-        .flatten()
-    {
-        let Some(object) = message.as_object_mut() else {
-            continue;
-        };
-        let mut remove_field = false;
-        match object.get_mut("reasoning_details") {
-            Some(Value::Array(details)) => {
-                let before = details.len();
-                details.retain(|entry| {
-                    entry.as_object().is_some_and(is_chat_gemini_text_sig_entry)
-                        || !requires_origin(entry)
-                        || keep_material(entry)
-                });
-                let removed = before - details.len();
-                if removed > 0 {
-                    cleaned += removed;
-                    remove_field = details.is_empty();
-                }
-            }
-            Some(value) => {
-                let drop_value = !value.as_object().is_some_and(is_chat_gemini_text_sig_entry)
-                    && requires_origin(value)
-                    && !keep_material(value);
-                if drop_value {
-                    cleaned += 1;
-                    remove_field = true;
-                }
-            }
-            None => {}
-        }
-        if remove_field {
-            object.remove("reasoning_details");
-        }
-    }
     cleaned
 }
 
-redacted_debug!(ResponsesPreflightCleanReport);
+/// Remove the `id` and `status` that a provider issued for input items. The
+/// `call_id` links and the target of an `item_reference` stay.
+pub(super) fn drop_item_ids(body: &mut Value) -> usize {
+    let items = body.get_mut("input").and_then(Value::as_array_mut);
+    let items = items.into_iter().flatten().filter_map(Value::as_object_mut);
+    items
+        .map(|item| {
+            let is_reference = item.get("type").and_then(Value::as_str) == Some("item_reference");
+            let had_id = !is_reference && item.remove("id").is_some();
+            let had_status = item.remove("status").is_some();
+            usize::from(had_id || had_status)
+        })
+        .sum()
+}
+
+/// Visit the material of every compaction that only its issuer can read.
+pub(super) fn visit_required_materials<B>(
+    body: &Value,
+    mut visit: impl FnMut(ReplayMaterialRef<'_>) -> ControlFlow<B>,
+) -> ControlFlow<B> {
+    let items = body.get("input").and_then(Value::as_array);
+    for item in items.into_iter().flatten().filter_map(Value::as_object) {
+        let text = |key: &str| item.get(key).and_then(Value::as_str);
+        if is_only_in_compaction(item)
+            && let (Some(kind), Some(encrypted)) = (text("type"), text("encrypted_content"))
+            && !encrypted.is_empty()
+            && let Ok(Some(material)) = decode_responses_encrypted_carrier_ref(kind, encrypted)
+        {
+            material.visit_opaque_materials(&mut visit)?;
+        }
+    }
+    ControlFlow::Continue(())
+}

@@ -6,7 +6,7 @@ use std::{
 };
 
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::{
     Dialect, DialectError, Result,
@@ -17,6 +17,9 @@ use crate::{
     },
     sse::SseEvent,
     translate::MAX_SSE_EVENT_BYTES,
+    web_search::{
+        MessagesSearch, MessagesSearches, is_web_search_server_call, messages_search_query,
+    },
 };
 
 const MAX_ANTHROPIC_STREAM_BLOCKS: usize = 1024;
@@ -27,12 +30,16 @@ enum AnthropicBlockKind {
     Thinking,
     ToolUse,
     WebSearch,
+    /// Complete from its start.
+    WebSearchResult,
 }
 
 #[derive(Debug)]
 struct OpenAnthropicBlock {
     slot: usize,
     kind: AnthropicBlockKind,
+    /// The ID of a search.
+    search_id: String,
     name: String,
     content: String,
     pending_input: Option<String>,
@@ -52,6 +59,7 @@ pub(crate) struct AnthropicStreamIn {
     next_slot: usize,
     blocks: HashMap<u64, OpenAnthropicBlock>,
     call_ids: HashSet<String>,
+    searches: MessagesSearches,
     accumulated_bytes: usize,
     stop_reason: Option<String>,
     usage: Option<anthropic::WireUsage>,
@@ -161,6 +169,7 @@ impl AnthropicStreamIn {
             AnthropicBlockKind::ToolUse | AnthropicBlockKind::WebSearch => {
                 delta.partial_json.as_deref().unwrap_or_default()
             }
+            AnthropicBlockKind::WebSearchResult => return Ok(Some(FastDeltaFacts::None)),
         };
         if let Some(event) = self.apply_block_delta(index, delta_type, text)? {
             outbound.push_into(event, out)?;
@@ -261,17 +270,17 @@ impl AnthropicStreamIn {
                 "duplicate anthropic block index",
             ));
         }
-        let search_call = block.and_then(crate::web_search::anthropic_search_text);
-        let search_results = block.and_then(crate::web_search::anthropic_search_result_text);
         if block_type == "redacted_thinking" {
             self.projection.unrepresentable("/content/data")?;
         }
-        if !matches!(block_type, "text" | "thinking" | "tool_use")
-            && search_call.is_none()
-            && search_results.is_none()
-        {
-            return Ok(Vec::new());
-        }
+        let kind = match block_type {
+            "text" => AnthropicBlockKind::Text,
+            "thinking" => AnthropicBlockKind::Thinking,
+            "tool_use" => AnthropicBlockKind::ToolUse,
+            "web_search_tool_result" => AnthropicBlockKind::WebSearchResult,
+            _ if block.is_some_and(is_web_search_server_call) => AnthropicBlockKind::WebSearch,
+            _ => return Ok(Vec::new()),
+        };
         if self.blocks.len() >= MAX_ANTHROPIC_STREAM_BLOCKS {
             return Err(DialectError::UnexpectedShape(
                 "anthropic stream exceeded open content block limit",
@@ -281,18 +290,16 @@ impl AnthropicStreamIn {
         let slot = self.next_slot;
         self.next_slot += 1;
 
-        let kind = if search_call.is_some() {
-            AnthropicBlockKind::WebSearch
-        } else {
-            match block_type {
-                "thinking" => AnthropicBlockKind::Thinking,
-                "tool_use" => AnthropicBlockKind::ToolUse,
-                _ => AnthropicBlockKind::Text,
-            }
-        };
-
         let (name, call_id) = match kind {
-            AnthropicBlockKind::WebSearch => ("web_search".to_owned(), String::new()),
+            AnthropicBlockKind::WebSearch => {
+                if self.searches.open_count() >= MAX_ANTHROPIC_STREAM_BLOCKS {
+                    return Err(DialectError::UnexpectedShape(
+                        "anthropic stream exceeded web search limit",
+                    ));
+                }
+                let id = block.and_then(|b| b.get("id")).and_then(Value::as_str);
+                ("web_search".to_owned(), id.unwrap_or_default().to_owned())
+            }
             AnthropicBlockKind::ToolUse => {
                 let identity = |field: &str| {
                     block
@@ -346,13 +353,11 @@ impl AnthropicStreamIn {
                 .map_or_else(|| "{}".to_owned(), Value::to_string)
         });
         let initial_text = match kind {
-            AnthropicBlockKind::Text => search_results.clone().or_else(|| {
-                block
-                    .and_then(|b| b.get("text"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            }),
+            AnthropicBlockKind::Text => block
+                .and_then(|b| b.get("text"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
             AnthropicBlockKind::Thinking => block
                 .and_then(|b| b.get("thinking"))
                 .and_then(Value::as_str)
@@ -390,6 +395,10 @@ impl AnthropicStreamIn {
             OpenAnthropicBlock {
                 slot,
                 kind,
+                search_id: match kind {
+                    AnthropicBlockKind::WebSearch => call_id.clone(),
+                    _ => String::new(),
+                },
                 name: name.clone(),
                 content,
                 pending_input,
@@ -401,7 +410,13 @@ impl AnthropicStreamIn {
         );
 
         Ok(match kind {
-            AnthropicBlockKind::Text | AnthropicBlockKind::WebSearch => {
+            // The search is complete once its result is known.
+            AnthropicBlockKind::WebSearch => Vec::new(),
+            AnthropicBlockKind::WebSearchResult => {
+                let search = self.searches.result(block.unwrap_or(&Value::Null));
+                vec![search_event(slot, search)]
+            }
+            AnthropicBlockKind::Text => {
                 let mut out = vec![IrStreamEvent::TextStart { slot }];
                 if let Some(text) = initial_text {
                     out.push(IrStreamEvent::TextDelta {
@@ -509,6 +524,7 @@ impl AnthropicStreamIn {
             AnthropicBlockKind::Text => "text",
             AnthropicBlockKind::Thinking => "thinking",
             AnthropicBlockKind::ToolUse | AnthropicBlockKind::WebSearch => "partial_json",
+            AnthropicBlockKind::WebSearchResult => return Ok(Vec::new()),
         };
         let text = delta
             .and_then(|d| d.get(field))
@@ -592,7 +608,7 @@ impl AnthropicStreamIn {
         open.retained_bytes = open.retained_bytes.saturating_add(text.len());
 
         Ok(match open.kind {
-            AnthropicBlockKind::WebSearch => None,
+            AnthropicBlockKind::WebSearch | AnthropicBlockKind::WebSearchResult => None,
             AnthropicBlockKind::Text => Some(IrStreamEvent::TextDelta {
                 slot: open.slot,
                 text: text.to_owned(),
@@ -637,25 +653,22 @@ impl AnthropicStreamIn {
         let mut out = Vec::new();
         match open.kind {
             AnthropicBlockKind::WebSearch => {
-                let input = serde_json::from_str::<Value>(&open.content)
-                    .map_err(|_| DialectError::UnexpectedShape("native web search input"))?;
-                let text = crate::web_search::anthropic_search_text(&json!({
-                    "type": "server_tool_use",
-                    "name": "web_search",
-                    "input": input,
-                }))
-                .expect("WebSearch blocks preserve the native tool kind");
-                out.push(IrStreamEvent::TextDelta {
-                    slot: open.slot,
-                    text: text.clone(),
-                    logprobs: None,
-                });
-                out.push(IrStreamEvent::TextDone {
-                    slot: open.slot,
-                    final_text: Some(text),
-                    close_item: true,
-                });
+                let input = match serde_json::from_str::<Value>(&open.content) {
+                    Ok(input) => input,
+                    // Like a tool call, it can end where the reply does.
+                    Err(error) if error.is_eof() => {
+                        self.truncated_tool = true;
+                        Value::Null
+                    }
+                    Err(_) => {
+                        return Err(DialectError::UnexpectedShape("native web search input"));
+                    }
+                };
+                let query = messages_search_query(&input);
+                self.charge_bytes(query.len())?;
+                self.searches.call(&open.search_id, query);
             }
+            AnthropicBlockKind::WebSearchResult => {}
             AnthropicBlockKind::Text => {
                 if !open.citations.is_empty() {
                     for annotation in
@@ -802,7 +815,7 @@ impl AnthropicStreamIn {
             Some("compaction") => IrStopReason::Compaction,
             _ => IrStopReason::EndTurn,
         };
-        if self.truncated_tool && !matches!(reason, IrStopReason::MaxTokens) {
+        if self.truncated_tool && !reason.stops_early() {
             return Err(DialectError::UnexpectedShape(
                 "incomplete anthropic tool input",
             ));
@@ -810,7 +823,7 @@ impl AnthropicStreamIn {
         self.finished = true;
         let mut out = Vec::new();
         for slot in self.empty_tools.drain(..) {
-            if matches!(reason, IrStopReason::MaxTokens) {
+            if reason.stops_early() {
                 out.push(IrStreamEvent::ToolCallIncomplete { slot });
             } else {
                 out.push(IrStreamEvent::ToolCallArgsDelta {
@@ -824,11 +837,26 @@ impl AnthropicStreamIn {
                 });
             }
         }
+        for search in self.searches.unfinished() {
+            out.push(search_event(self.next_slot, search));
+            self.next_slot += 1;
+        }
         if let Some(usage) = self.usage.take() {
             out.push(IrStreamEvent::Usage(usage.snapshot()));
         }
         out.push(IrStreamEvent::Finish { reason });
         Ok(out)
+    }
+}
+
+fn search_event(slot: usize, search: MessagesSearch) -> IrStreamEvent {
+    IrStreamEvent::WebSearch {
+        slot,
+        id: Some(search.id),
+        query: Some(search.query),
+        hits: search.hits,
+        failed: search.failed,
+        rendered_text: None,
     }
 }
 

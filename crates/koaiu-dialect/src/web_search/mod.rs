@@ -16,6 +16,7 @@ pub use request::{
 use serde_json::Value;
 
 use crate::diagnostics::{ConversionCode, ConversionDiagnostic};
+use crate::ir::IrWebSearchHit;
 use crate::{Dialect, DialectError};
 
 pub(crate) fn search_error(error: WebSearchError, from: Dialect, to: Dialect) -> DialectError {
@@ -26,35 +27,97 @@ pub(crate) fn search_error(error: WebSearchError, from: Dialect, to: Dialect) ->
     ConversionDiagnostic::rejected(from, to, "/tools", code).into()
 }
 
-#[must_use]
-pub(crate) fn anthropic_search_text(block: &Value) -> Option<String> {
-    if block.get("type").and_then(Value::as_str) != Some("server_tool_use")
-        || block.get("name").and_then(Value::as_str) != Some("web_search")
-    {
-        return None;
-    }
-    Some(
-        block
-            .pointer("/input/query")
-            .and_then(Value::as_str)
-            .map_or_else(
-                || "[Web search]".to_owned(),
-                |query| format!("[Web search: {query}]"),
-            ),
-    )
+/// A search of a Messages reply with its result.
+pub(crate) struct MessagesSearch {
+    pub(crate) id: String,
+    pub(crate) query: String,
+    pub(crate) hits: Vec<IrWebSearchHit>,
+    pub(crate) failed: bool,
 }
 
-#[must_use]
-pub(crate) fn anthropic_search_result_text(block: &Value) -> Option<String> {
-    if block.get("type").and_then(Value::as_str) != Some("web_search_tool_result") {
-        return None;
+/// Pairs the searches of a Messages reply with their results, which come in
+/// blocks of their own.
+#[derive(Debug, Default)]
+pub(crate) struct MessagesSearches {
+    /// The ID and the query of each search that has no result yet.
+    open: Vec<(String, String)>,
+}
+
+impl MessagesSearches {
+    pub(crate) fn open_count(&self) -> usize {
+        self.open.len()
     }
-    let content = block.get("content")?;
-    if let Some(error) = content.get("error_code").and_then(Value::as_str) {
-        return Some(format!("[Web search error: {error}]"));
+
+    pub(crate) fn call(&mut self, id: &str, query: &str) {
+        self.open.push((id.to_owned(), query.to_owned()));
     }
-    let sources = source_lines(content.as_array()?.iter());
-    (!sources.is_empty()).then(|| format!("[Web search results]\n{}", sources.join("\n")))
+
+    /// The search that a `web_search_tool_result` block completes.
+    pub(crate) fn result(&mut self, block: &Value) -> MessagesSearch {
+        let id = block.get("tool_use_id").and_then(Value::as_str);
+        let id = id.unwrap_or_default();
+        let call = self.open.iter().position(|(open, _)| open == id);
+        let query = call.map(|at| self.open.remove(at).1).unwrap_or_default();
+        // An error is an object in place of the list.
+        let results = block.get("content").and_then(Value::as_array);
+        MessagesSearch {
+            id: messages_search_id(id),
+            query,
+            failed: results.is_none(),
+            hits: source_hits(results.into_iter().flatten()),
+        }
+    }
+
+    /// The searches that are still without a result when the reply ends.
+    pub(crate) fn unfinished(&mut self) -> impl Iterator<Item = MessagesSearch> + use<> {
+        let open = std::mem::take(&mut self.open);
+        open.into_iter().map(|(id, query)| MessagesSearch {
+            id: messages_search_id(&id),
+            query,
+            hits: Vec::new(),
+            failed: true,
+        })
+    }
+}
+
+pub(crate) fn messages_search_query(input: &Value) -> &str {
+    let query = input.get("query").and_then(Value::as_str);
+    query.unwrap_or_default()
+}
+
+/// Responses clients can send the ID to a native upstream, which checks the
+/// prefix.
+fn messages_search_id(id: &str) -> String {
+    format!("ws_{id}")
+}
+
+/// Whether text can show all that a Responses history says about a search.
+/// Results that only the provider has were never part of it.
+pub(crate) fn is_portable_search_item(item: &Value) -> bool {
+    item.get("type").and_then(Value::as_str) == Some("web_search_call")
+        && item.pointer("/action/type").and_then(Value::as_str) == Some("search")
+}
+
+pub(crate) fn responses_search_failed(item: &Value) -> bool {
+    item.get("status").and_then(Value::as_str) == Some("failed")
+}
+
+/// The public part of a list of sources. The first entry of a URL counts.
+fn source_hits<'a>(sources: impl Iterator<Item = &'a Value>) -> Vec<IrWebSearchHit> {
+    let mut seen = std::collections::HashSet::new();
+    let hits = sources.filter_map(|source| {
+        let field = |key| {
+            let text = source.get(key).and_then(Value::as_str).map(str::trim);
+            text.filter(|text| !text.is_empty())
+        };
+        let url = field("url")?;
+        seen.insert(url).then(|| IrWebSearchHit {
+            title: field("title").unwrap_or(url).to_owned(),
+            url: url.to_owned(),
+            page_age: field("page_age").map(str::to_owned),
+        })
+    });
+    hits.collect()
 }
 
 #[must_use]
@@ -82,9 +145,14 @@ pub(crate) fn responses_search_text(item: &Value) -> Option<String> {
                         .and_then(Value::as_str)
                         .map(str::to_owned)
                 });
+            let label = if responses_search_failed(item) {
+                "Web search without a result"
+            } else {
+                "Web search"
+            };
             queries.map_or_else(
-                || "[Web search]".to_owned(),
-                |queries| format!("[Web search: {queries}]"),
+                || format!("[{label}]"),
+                |queries| format!("[{label}: {queries}]"),
             )
         }
         "open_page" => format!(
@@ -137,10 +205,9 @@ pub(crate) fn public_source_link(source: &Value) -> Option<String> {
 
 #[must_use]
 pub(crate) fn responses_search_id(item: &Value) -> Option<&str> {
-    (item.get("type").and_then(Value::as_str) == Some("web_search_call")
-        && item.pointer("/action/type").and_then(Value::as_str) == Some("search"))
-    .then(|| item.get("id").and_then(Value::as_str))
-    .flatten()
+    is_portable_search_item(item)
+        .then(|| item.get("id").and_then(Value::as_str))
+        .flatten()
 }
 
 /// Extracts structured query and source hits from a Responses `web_search_call`
@@ -148,7 +215,7 @@ pub(crate) fn responses_search_id(item: &Value) -> Option<&str> {
 #[must_use]
 pub(crate) fn responses_search_structured(
     item: &Value,
-) -> Option<(Option<String>, Vec<crate::ir::IrWebSearchHit>)> {
+) -> Option<(Option<String>, Vec<IrWebSearchHit>)> {
     if item.get("type").and_then(Value::as_str) != Some("web_search_call") {
         return None;
     }
@@ -177,34 +244,6 @@ pub(crate) fn responses_search_structured(
                 .filter(|q| !q.is_empty())
                 .map(str::to_owned)
         });
-    let mut hits = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    if let Some(sources) = action.get("sources").and_then(Value::as_array) {
-        for source in sources {
-            let Some(url) = source
-                .get("url")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|u| !u.is_empty())
-            else {
-                continue;
-            };
-            if !seen.insert(url.to_owned()) {
-                continue;
-            }
-            let title = source
-                .get("title")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .unwrap_or(url)
-                .to_owned();
-            hits.push(crate::ir::IrWebSearchHit {
-                title,
-                url: url.to_owned(),
-                page_age: None,
-            });
-        }
-    }
-    Some((query, hits))
+    let sources = action.get("sources").and_then(Value::as_array);
+    Some((query, source_hits(sources.into_iter().flatten())))
 }

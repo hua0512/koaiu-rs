@@ -1,6 +1,6 @@
 //! SubQ (Subquadratic) model catalog, aliases, profiles, and effort normalization.
 
-use crate::ingress::final_model_segment;
+use crate::{EffortFit, NativeLimits, ingress::final_model_segment};
 
 const SAVANT_EFFORT_LEVELS: &[&str] = &["low", "high", "max"];
 const TEXT_AND_IMAGE_MODALITIES: &[&str] = &["text", "image"];
@@ -121,25 +121,28 @@ pub fn is_savant_model(model: &str) -> bool {
 
 /// Maps a known SubQ alias or canonical model name to its canonical reference model ID.
 #[must_use]
-pub fn canonical_reference_model(model: &str) -> Option<&'static str> {
+pub(crate) fn canonical_reference_model(model: &str) -> Option<&'static str> {
     profile(model).map(|entry| entry.canonical_model)
 }
 
-/// Documented context window for known SubQ models.
-#[must_use]
-pub fn context_window(model: &str) -> Option<u64> {
-    profile(model).map(|entry| entry.context_window)
+pub(crate) fn limits(model: &str) -> Option<NativeLimits> {
+    let entry = profile(model)?;
+    Some(NativeLimits::new(
+        Some(entry.context_window),
+        Some(entry.max_output_tokens),
+    ))
 }
 
-/// Normalizes an OpenAI reasoning-effort tier to the three SubQ Savant tiers
-/// (`low`, `high`, `max`). Returns `None` for `"none"` or unrecognized values,
-/// because Savant always reasons and rejects `"none"` with HTTP 400.
-#[must_use]
-pub fn normalize_savant_reasoning_effort(raw: &str) -> Option<&'static str> {
-    match crate::ingress::lowercase(raw.trim()).as_ref() {
-        "minimal" | "low" => Some("low"),
-        "medium" | "high" => Some("high"),
-        "xhigh" | "max" => Some("max"),
-        _ => None,
+/// Savant has three levels, always reasons and rejects `none`.
+pub(crate) fn effort(model: &str, label: &str) -> Option<EffortFit> {
+    if !is_savant_model(model) {
+        return None;
     }
+    let level = match label {
+        "minimal" | "low" => "low",
+        "medium" | "high" => "high",
+        "xhigh" | "max" => "max",
+        _ => return Some(EffortFit::Unsupported),
+    };
+    Some(EffortFit::from_rule(label, level, profile(model).is_some()))
 }

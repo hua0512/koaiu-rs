@@ -74,6 +74,23 @@ impl ConversionDiagnostic {
     }
 }
 
+/// A client control that did not reach a converted request.
+///
+/// Conversion rejects losses that change what a request means. The remaining
+/// preferences are omitted and reported here. The report covers request-level
+/// controls. It excludes options nested in tools or content blocks, values
+/// adjusted to a supported level and settings that only shape the reply.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum Omission {
+    /// JSON Pointer to a recognized control in the client's request. For an
+    /// object such as `/metadata`, some of its entries may have survived.
+    Control(&'static str),
+    /// Number of fields this version does not recognize. Their names are
+    /// withheld because the client chooses them.
+    Unrecognized(usize),
+}
+
 fn read_path<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
     String::deserialize(input).map(bounded_path)
 }

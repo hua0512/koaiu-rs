@@ -341,7 +341,8 @@ pub fn validate_claude_model_request(
 /// region-prefixed Anthropic IDs. Preserve historical blocks on an unknown model.
 #[must_use]
 pub fn resolve_thinking_protocol(model_id: &str) -> ThinkingProtocol {
-    let model_id = koaiu_models::anthropic::canonical_profiled_model(model_id).unwrap_or(model_id);
+    let model_id = koaiu_models::anthropic::profile(model_id)
+        .map_or(model_id, |profile| profile.canonical_model);
     let id = koaiu_models::canonicalize_ingress_model(model_id)
         .unwrap_or(model_id)
         .to_ascii_lowercase();

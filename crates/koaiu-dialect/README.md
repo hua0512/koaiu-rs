@@ -9,9 +9,74 @@ Create a `DialectPair` with the client's format and the upstream format. Call `p
 
 Consume the reply with `json(bytes)` for a complete response or `chunks()` for incremental SSE. For a parsed object use `request_value(RequestInput::Parsed(value), &options)` and `json_value(value)`. Pass `ResponseOptions::default().with_created_at(seconds)` to `reply.with_options(...)` to supply a timestamp when the upstream omits it. An explicit upstream timestamp takes precedence.
 
-Each response consumes one handler. Start a new attempt from the original input. The caller must associate the correct transport with each handler. Verify the origin of replay material before passing it on, including inline signatures and resolved reference maps.
+Before sending, `model()` and `is_streaming()` give the effective values, which GenerateContent needs for its URL. `omissions()` lists request controls the upstream format or model did not accept, such as `/seed`. All three return `None` when the body passed through uninspected, which includes an empty body. Treat that as unknown and handle a missing model before building a URL.
 
-See the [round trip and typed failure](examples/round_trip.rs) and [asynchronous stream](examples/stream.rs) examples.
+For an HTTP status that is not a success, call `error(status, bytes)` instead of `json`. It always returns a body in the client's error format, even if a proxy sent HTML or nothing. Headers such as `retry-after` remain yours to forward.
+
+### When the client and the upstream disagree about streaming
+
+Set the upstream's mode with `RequestOptions::with_streaming`. Then use one of these on the same handler. Both work without a runtime and return a `ReplyError` before anything is delivered.
+
+| Upstream sends | Client wants | Call |
+| --- | --- | --- |
+| SSE | One JSON body | `collect(CollectLimits { wire_bytes, reply_bytes })`, then `push` and `finish` |
+| One JSON body | SSE | `sse_from_json(&body, max_bytes)` |
+
+`ReplyError` separates a provider failure, which has a status and an error body for the client, from a reply that ended early, a limit that was exceeded and content that cannot be converted. A stop for a token limit or a content filter is a complete reply with that stop reason. The limits are required because no default fits every host. `reply_bytes` counts retained content. The JSON body can be larger by its syntax and escapes.
+
+Both work for same-format pairs too, where they keep fields that this crate does not know. `sse_from_json` cannot recover the original timing, so each piece of content arrives in one delta. `collect` leaves out usage that the provider did not report. A cross-format Messages stream always reports counts, with zero for unknown ones, so take usage for accounting from the upstream body.
+
+Each response consumes one handler. Start a new attempt from the original bytes, not from a parsed copy. Copying a parsed body usually costs more than decoding it again, and nothing has to stay in memory while you wait for the first upstream. The caller must associate the correct transport with each handler.
+
+### Checking the history
+
+Signatures and encrypted reasoning only work with the account that issued them, and a client can send back anything. Verify their origin before you pass them on.
+
+| Step | Call |
+| --- | --- |
+| Read the request | `RequestReplay::read(&body, client)` |
+| Collect what to look up | `visit`, or `visit_required` for state that the history cannot do without |
+| Remove what the chosen upstream did not issue | `clean(ReplayTrust::new(keep))` |
+| Convert | `pair.request_with_options(replay, &options)` |
+
+A body without replay fields is not parsed, and an unchanged body keeps its bytes. The one exception is a JSON object that repeats a key. The last value counts and the body is written again without the others, so that the upstream cannot read a value you never saw. `ReplayTrust` is used up by one `clean`, because the next attempt can go to another account. Cleaning keeps visible text and calls with their arguments and order.
+
+Compare a whole material with your records, for example by a digest of its serialized form. Finding a known signature somewhere inside it proves nothing, because the client writes everything around it. To record what a reply issues, call `visit_opaque_materials` on each material from `visit_response_replay_materials`. The records then match what `clean` asks about.
+
+Chat has no field for the signature of a Gemini call, so the call ID carries it, and clients of every format send such an ID back. Only IDs in that exact form are read as signed. If `clean` removes the signature, the call and all its results change to the plain ID together. A plain ID that is already taken gets a number, so two calls never share one ID. All other IDs stay as they are. A conversion of a Chat request that was not cleaned names its calls by the same rule. It says nothing about the origin of the signatures.
+
+`clean` returns `UnrecoverableHistory` and changes nothing if state from another issuer cannot be removed safely. `reason()` is `Compaction` for a Responses compaction without a readable summary, and `UnresolvedId` for a signed ID whose call or item is missing or not certain. `material()` names the state. Route such a request to the issuer or reject it.
+
+For requests that refer to stored Gemini signatures, look up `gemini_signature_keys` and pass the result both to `ReplayTrust::with_gemini_signatures` and to `RequestOptions::with_resolved_gemini_signatures`. `drop_item_ids` is a separate choice for Responses items whose IDs belong to another account.
+
+### Models that the name does not describe
+
+A cross-format conversion follows the published rules of models it knows by name, for example which Claude models take a temperature. Supply `ModelFacts` for an alias, a deployment name or a newer model.
+
+```rust
+use koaiu_dialect::{ModelFacts, RequestOptions};
+use koaiu_models::ModelQuery;
+
+// `prod-chat` is this host's name for a published model.
+let behind = ModelQuery { provider: "openai", id: "gpt-6-sol" }.resolve();
+let facts = ModelFacts::default()
+    .rules_of(behind.id())
+    .reasoning(behind.catalog().and_then(|facts| facts.reasoning()))
+    .max_output_tokens(behind.limits().output_tokens);
+let options = RequestOptions::default()
+    .with_model("prod-chat")
+    .with_model_facts(facts);
+```
+
+`None` means unknown and changes nothing. `Some(false)` leaves the control out and reports it in `omissions()`. A fact never relaxes a rule of the format. A request that needs what the model cannot do is still rejected.
+
+### Reading failures and terminals
+
+`terminal::Failure::from_http(upstream, status, &body)` reads an error once. Its `kind` tells billing from an ordinary rate limit even if both arrive as 429, and it names tool rate limits, content policy, overload and unusable replay state. The provider's code, type and message are there for your own rules. A converted stream keeps the same value in `chunks.failure()`, and `ReplyError::Failed` carries it for whole replies.
+
+`terminal::Terminal::read(upstream, &value)` reads one native event or whole reply that you already parsed. It returns the end as completed, incomplete with its reason, or failed, and `None` if the reply has not ended. Neither type says whether to retry.
+
+See the [round trip and typed failure](examples/round_trip.rs), [host with a failing upstream](examples/host.rs), [bridge between SSE and JSON](examples/bridge.rs), [two accounts with their own history](examples/attempts.rs) and [asynchronous stream](examples/stream.rs) examples. The [migration guide](MIGRATION.md) maps 0.1 calls to 0.2.
 
 ## Text conversion
 
@@ -31,10 +96,20 @@ Other identifiers, including speech, transcription, realtime, video and standalo
 ## Fidelity and limits
 
 - An unchanged native body shares its original `Bytes`, preserving unknown fields, key order and number spelling. Native reasoning restoration, Responses metadata or terminal repair, and requested Chat normalization can rewrite bodies.
-- Cross-format mapping can omit optional presentation fields and reorder content blocks. An unmatched Responses tool result is omitted for Chat and Messages. GenerateContent rejects it. A hosted tool that the destination cannot execute is rejected before sending.
+- Cross-format conversion needs a model. `with_model` takes precedence over the body and supplies the one a GenerateContent client carries in its URL. Without either, the request is rejected at `/model`. Same-format requests have no such requirement.
+- Cross-format mapping can omit optional presentation fields and reorder content blocks. `omissions()` covers request-level controls only. It does not list options nested in tools or content, or values adjusted to a supported level. An unmatched Responses tool result is omitted for Chat and Messages. GenerateContent rejects it. A hosted tool that the destination cannot execute is rejected before sending.
+- Citation positions count in the text that the client receives, also if it joins several parts. They are characters, or bytes for GenerateContent. A position that is not known is left out. A Messages reply cites only next to a search it contains, and a Messages stream only while that text is still open. Other sources follow the text as links. Source types other than URLs do not reach Chat clients.
+- The query and the results of a search are not added to the text of an answer. Responses clients get `web_search_call` items, Messages clients search blocks and GenerateContent clients `groundingMetadata`. A Chat reply has no field for a search. Chat clients get the cited sources as annotations, but neither the query nor other results.
+- Of a Messages search, other formats get the query and the URLs of the results. Encrypted contents, page ages and error codes are lost, for Responses clients the titles as well. A search that failed, or whose result is not in the reply, has the status `failed` in Responses and looks like one without results in GenerateContent. Other server tools of a Messages upstream, such as page fetches and code execution, are left out.
+- Page visits of a Responses reply have no form elsewhere. Chat clients do not get them. Messages and GenerateContent clients get text such as `[Opened web page: ...]`, which can break an answer in a requested JSON format.
+- A search in a Responses history is sent to other formats as text with its query and sources, like a Messages search without encrypted results. Page visits in a history are rejected, because only the provider knows what the model read.
+- GenerateContent can leave out the IDs of calls. The other formats need them, so these calls become `call_0`, `call_1` and so on, without the IDs that the history in the request already has. A call that comes with an ID keeps it, unless another call of the conversation has the same one. The names depend only on the request and the order of the calls, so whole, streamed and bridged replies agree. Turns that the client leaves out of the request cannot be considered.
+- A GenerateContent stream reports searches and citations together in its last chunk, up to 1,024 entries and 1 MiB.
+- A Chat stream can return to reasoning after a part of the answer or between calls. Each return becomes a new reasoning item or block at that point. After 128 of them the last one takes the rest. A whole Chat reply has one field for reasoning, so it comes first there.
 - Unrepresentable tool schemas and opaque replay are rejected by default. Choose `permissive_tool_schema` only if dropping unsupported annotations is acceptable. For history, `omit_unusable_signatures` allows loss of native signatures and encrypted state. `strip_foreign_reasoning` additionally permits removal of foreign replay envelopes. The independent reply setting `omit_unrepresentable_replay` permits omission on the return path.
 - JSON objects preserve insertion order. Do not rely on duplicate keys. Typed duplicate fields and duplicate Decisions object keys are rejected. Parsing an already constructed JSON value cannot recover duplicates. Fractional and large numbers may round with default JSON features. Enabling arbitrary precision downstream can change number formatting.
 - Synchronous `push` and `finish` can return both bytes and an error. Process the bytes first. Stop at the first error. Call `finish` at EOF for incomplete trailing frames.
+- An empty `error` does not prove success. A provider failure or an early disconnect can be converted without one. Check `finish().outcome`, where `source` and `conversion` are separate facts and `succeeded()` requires both. Same-format Messages and GenerateContent streams are not inspected and report `Unverified`.
 
 Empty byte bodies pass through request and complete JSON translation, even across formats. Check for a required body and validate the transport status separately. Native pass-through does not validate the provider payload.
 
@@ -50,18 +125,17 @@ Treat tool deltas as provisional. Validate call identity, authorization, schema 
 
 Feed fragmented or coalesced chunks to `SseDecoder::new(max_frame_bytes)`. Its configured cap includes the separator and can be smaller or larger than 8 MiB. `next_wire_filtered` checks this cap before the filter runs, even if the filter skips decoding. A larger decoder cap leaves the translator limit unchanged. `push_filtered` takes borrowed bytes. `push_filtered_bytes` can share a contiguous owned frame. Split frames require assembly. Limit the transport chunk size too. The caller controls reconnection and replay.
 
-`parse_sse_block` and `parse_sse_block_events` expect one framed UTF-8 block and have no byte cap. Manually constructing a frame also bypasses size checks. Enforce a limit before decoding or constructing the frame. Derive all decoded fields from the same raw block.
+`parse_sse_block_events` expects one framed UTF-8 block and has no byte cap. One block can hold several events. If you need exactly one, check the count instead of taking the first. Manually constructing a frame also bypasses size checks. Enforce a limit before decoding or constructing the frame. Derive all decoded fields from the same raw block.
 
 ```rust
 use bytes::Bytes;
-use koaiu_dialect::sse::{WireSseFrame, parse_sse_block, parse_sse_block_events};
+use koaiu_dialect::sse::{WireSseFrame, parse_sse_block_events};
 use koaiu_dialect::translate::MAX_SSE_EVENT_BYTES;
 
 let block = Bytes::from_static(b"data: {}\n\n");
 assert!(block.len() <= MAX_SSE_EVENT_BYTES);
 let text = std::str::from_utf8(&block).unwrap();
-let single = parse_sse_block(text).unwrap();
-assert_eq!(parse_sse_block_events(text).unwrap(), vec![single]);
+assert_eq!(parse_sse_block_events(text).unwrap().len(), 1);
 let deferred = WireSseFrame::Raw(block);
 assert_eq!(deferred.raw(), b"data: {}\n\n".as_slice());
 ```
@@ -95,4 +169,4 @@ See [LICENSE](LICENSE) for the MIT terms.
 
 ## Versions and upgrades
 
-Version 0.1.0 uses Edition 2024 and targets current stable Rust. Pre-1.0 minor upgrades can change the API. Review the conversion matrix, default options, loss diagnostics, limits and stream completion behavior. Match typed errors with a wildcard for future variants. Replay representative request and response pairs with your application's JSON features and transport chunk sizes before upgrading.
+Version 0.2.0 uses Edition 2024 and targets current stable Rust. Pre-1.0 minor upgrades can change the API. See [MIGRATION.md](MIGRATION.md) for the changes from 0.1. Review the conversion matrix, default options, loss diagnostics, limits and stream completion behavior. Match typed errors with a wildcard for future variants. Replay representative request and response pairs with your application's JSON features and transport chunk sizes before upgrading.

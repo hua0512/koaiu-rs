@@ -5,20 +5,30 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{Value, json};
 
 use crate::{
+    DialectError, Result,
     dialects::anthropic::{
         self,
-        codec::{annotation_to_anthropic_citation, annotation_to_source_link},
+        codec::{annotation_to_anthropic_citation, annotation_to_source_link, search_result_block},
     },
     ir::{
         IrCallSignature, IrReasoningReplay, IrStopReason, IrUsage,
         stream::{IrStreamEvent, OutboundSseFrame},
     },
     sse::{SseEvent, serialize_sse_payload_into},
-    tools::arguments::{MAX_BUFFERED_READ_ARGUMENT_BYTES, sanitize_buffered_read_arguments},
+    tools::arguments::{
+        MAX_BUFFERED_READ_ARGUMENT_BYTES, NOT_AN_OBJECT, is_object,
+        sanitize_buffered_read_arguments,
+    },
     translate::MAX_SSE_EVENT_BYTES,
 };
 
 const MAX_SOURCE_LINK_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CITABLE_BYTES: usize = 1024 * 1024;
+const ARGUMENTS_TOO_LARGE: DialectError =
+    DialectError::UnexpectedShape("tool arguments exceeded stream byte limit");
+const ARGUMENTS_CONTRADICT: DialectError =
+    DialectError::UnexpectedShape("completed tool arguments contradict emitted arguments");
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum OutBlockKind {
     Text,
@@ -53,6 +63,9 @@ pub(crate) struct AnthropicStreamOut {
     search_calls: HashSet<String>,
     search_seq: u64,
     had_structured_search: bool,
+    /// Text of the messages that started after a search, for `cited_text`.
+    citable_text: HashMap<usize, String>,
+    citable_bytes: usize,
     usage: IrUsage,
 }
 
@@ -91,47 +104,30 @@ impl AnthropicStreamOut {
         Self::default()
     }
 
-    pub(crate) fn push_into(&mut self, event: IrStreamEvent, out: &mut Vec<u8>) {
+    /// Write the event's frames. An error is a failure of this encoder. A
+    /// failure that the provider reported becomes an `error` event instead.
+    pub(crate) fn push_into(&mut self, event: IrStreamEvent, out: &mut Vec<u8>) -> Result<()> {
         if self.terminal_emitted {
-            return;
+            return Ok(());
         }
         match event {
-            IrStreamEvent::TextDelta { slot, text, .. }
-            | IrStreamEvent::RefusalDelta { slot, text, .. } => {
-                if text.is_empty() {
-                    return;
-                }
-                for frame in self.open_text_block(slot) {
-                    frame.write_to(out);
-                }
-                let Some(open) = self.blocks.get(&slot) else {
-                    return;
-                };
-                serialize_sse_payload_into(
-                    Some("content_block_delta"),
-                    &ContentBlockDeltaEvent {
-                        kind: "content_block_delta",
-                        index: open.index,
-                        delta: TextDeltaPayload {
-                            kind: "text_delta",
-                            text: &text,
-                        },
-                    },
-                    out,
-                );
+            IrStreamEvent::TextDelta { slot, text, .. } => {
+                self.write_text(slot, &text, out);
+                self.record_citable_text(slot, &text);
             }
+            IrStreamEvent::RefusalDelta { slot, text } => self.write_text(slot, &text, out),
             IrStreamEvent::ReasoningDelta { slot, text } => {
                 if text.is_empty() {
-                    return;
+                    return Ok(());
                 }
                 for frame in self.open_reasoning_block(slot, None) {
                     frame.write_to(out);
                 }
                 let Some(open) = self.blocks.get(&slot) else {
-                    return;
+                    return Ok(());
                 };
                 if open.closed {
-                    return;
+                    return Ok(());
                 }
                 serialize_sse_payload_into(
                     Some("content_block_delta"),
@@ -148,44 +144,31 @@ impl AnthropicStreamOut {
             }
             IrStreamEvent::ToolCallArgsDelta { slot, delta } => {
                 if delta.is_empty() {
-                    return;
+                    return Ok(());
                 }
                 let read_buffered = {
                     let Some(open) = self.blocks.get(&slot) else {
-                        return;
+                        return Ok(());
                     };
                     if open.kind != OutBlockKind::ToolUse || open.closed || open.arguments_done {
-                        return;
+                        return Ok(());
                     }
                     open.tool_name == "Read" && !open.argument_buffer_overflowed
                 };
                 if read_buffered {
-                    for frame in self.on_tool_delta(slot, &delta) {
+                    for frame in self.on_tool_delta(slot, &delta)? {
                         frame.write_to(out);
                     }
-                    return;
+                    return Ok(());
                 }
-                let index = {
-                    let Some(open) = self.blocks.get_mut(&slot) else {
-                        return;
-                    };
-                    if open.argument_buffer.len().saturating_add(delta.len()) > MAX_SSE_EVENT_BYTES
-                    {
-                        None
-                    } else {
-                        open.argument_buffer.push_str(&delta);
-                        Some(open.index)
-                    }
+                let Some(open) = self.blocks.get_mut(&slot) else {
+                    return Ok(());
                 };
-                let Some(index) = index else {
-                    for frame in self.emit_terminal_error(
-                        "api_error",
-                        "tool arguments exceeded stream byte limit".to_owned(),
-                    ) {
-                        frame.write_to(out);
-                    }
-                    return;
-                };
+                if open.argument_buffer.len().saturating_add(delta.len()) > MAX_SSE_EVENT_BYTES {
+                    return Err(ARGUMENTS_TOO_LARGE);
+                }
+                open.argument_buffer.push_str(&delta);
+                let index = open.index;
                 serialize_sse_payload_into(
                     Some("content_block_delta"),
                     &ContentBlockDeltaEvent {
@@ -200,18 +183,58 @@ impl AnthropicStreamOut {
                 );
             }
             other => {
-                for frame in self.push_cold(other) {
+                for frame in self.push_cold(other)? {
                     frame.write_to(out);
                 }
             }
         }
+        Ok(())
     }
 
-    fn push_cold(&mut self, event: IrStreamEvent) -> Vec<OutboundSseFrame> {
-        if self.terminal_emitted {
-            return Vec::new();
+    fn write_text(&mut self, slot: usize, text: &str, out: &mut Vec<u8>) {
+        if text.is_empty() {
+            return;
         }
-        match event {
+        for frame in self.open_text_block(slot) {
+            frame.write_to(out);
+        }
+        let Some(open) = self.blocks.get(&slot) else {
+            return;
+        };
+        serialize_sse_payload_into(
+            Some("content_block_delta"),
+            &ContentBlockDeltaEvent {
+                kind: "content_block_delta",
+                index: open.index,
+                delta: TextDeltaPayload {
+                    kind: "text_delta",
+                    text,
+                },
+            },
+            out,
+        );
+    }
+
+    /// Keep text that a citation can quote, in messages after a search.
+    fn record_citable_text(&mut self, slot: usize, text: &str) {
+        let Some(kept) = self.citable_text.get_mut(&slot) else {
+            return;
+        };
+        if self.citable_bytes.saturating_add(text.len()) > MAX_CITABLE_BYTES {
+            // Citations of this message have no quotes from here on.
+            self.citable_bytes -= kept.len();
+            self.citable_text.remove(&slot);
+            return;
+        }
+        self.citable_bytes += text.len();
+        kept.push_str(text);
+    }
+
+    fn push_cold(&mut self, event: IrStreamEvent) -> Result<Vec<OutboundSseFrame>> {
+        if self.terminal_emitted {
+            return Ok(Vec::new());
+        }
+        Ok(match event {
             IrStreamEvent::Start { id, model, .. } => {
                 if !id.is_empty() {
                     self.response_id = id;
@@ -237,7 +260,7 @@ impl AnthropicStreamOut {
                 content_index,
                 annotation,
                 ..
-            } => self.emit_source_link(slot, content_index, &annotation.raw),
+            } => self.emit_source_link(slot, content_index, &annotation.raw)?,
             IrStreamEvent::TextDone {
                 slot, close_item, ..
             } => {
@@ -277,17 +300,30 @@ impl AnthropicStreamOut {
                 name,
                 thought_signature,
             } => self.open_tool_block(slot, call_id, name, thought_signature),
-            IrStreamEvent::ToolCallIncomplete { slot } => self.close_block(slot),
+            IrStreamEvent::ToolCallIncomplete { slot } => {
+                let mut out = Vec::new();
+                // Without any arguments, `{}` would look like a finished call.
+                if self
+                    .blocks
+                    .get(&slot)
+                    .is_some_and(|open| !open.argument_buffer.is_empty())
+                {
+                    out.extend(self.finalize_read_arguments(slot, None)?);
+                }
+                out.extend(self.close_block(slot));
+                out
+            }
             IrStreamEvent::ToolCallDone {
                 slot,
                 final_arguments,
                 close_item,
-            } => self.on_tool_done(slot, final_arguments.as_deref(), close_item),
+            } => self.on_tool_done(slot, final_arguments.as_deref(), close_item)?,
             IrStreamEvent::WebSearch {
                 slot,
                 id,
                 query,
                 hits,
+                failed,
                 rendered_text,
             } => {
                 if query.is_some() || !hits.is_empty() {
@@ -297,16 +333,7 @@ impl AnthropicStreamOut {
                     self.search_calls.insert(count_key);
                     self.had_structured_search = true;
                     let mut out = self.ensure_started();
-                    // Close any currently open content blocks before inserting
-                    // standalone server_tool_use + web_search_tool_result blocks.
-                    let open_slots: Vec<usize> = self
-                        .blocks
-                        .iter()
-                        .filter_map(|(&k, b)| (!b.closed).then_some(k))
-                        .collect();
-                    for open_slot in open_slots {
-                        out.extend(self.close_block(open_slot));
-                    }
+                    out.extend(self.close_text_blocks());
                     let tool_use_id = format!("srvtoolu_{}", self.search_seq);
                     self.search_seq += 1;
                     let query_json = json!({ "query": query.unwrap_or_default() }).to_string();
@@ -347,28 +374,12 @@ impl AnthropicStreamOut {
 
                     let result_index = self.next_index;
                     self.next_index += 1;
-                    let results: Vec<Value> = hits
-                        .into_iter()
-                        .map(|hit| {
-                            json!({
-                                "type": "web_search_result",
-                                "title": hit.title,
-                                "url": hit.url,
-                                "encrypted_content": "",
-                                "page_age": hit.page_age,
-                            })
-                        })
-                        .collect();
                     out.push(OutboundSseFrame::Event(SseEvent::new(
                         "content_block_start",
                         json!({
                             "type": "content_block_start",
                             "index": result_index,
-                            "content_block": {
-                                "type": "web_search_tool_result",
-                                "tool_use_id": tool_use_id,
-                                "content": results,
-                            },
+                            "content_block": search_result_block(&tool_use_id, hits, failed),
                         }),
                     )));
                     out.push(OutboundSseFrame::Event(SseEvent::new(
@@ -396,7 +407,7 @@ impl AnthropicStreamOut {
                 json!({ "type": "ping" }),
             ))],
             IrStreamEvent::ServiceTier(_) => Vec::new(),
-            IrStreamEvent::Finish { reason } => self.on_finish(reason),
+            IrStreamEvent::Finish { reason } => self.on_finish(reason)?,
             IrStreamEvent::Failed {
                 code,
                 error_type,
@@ -412,9 +423,9 @@ impl AnthropicStreamOut {
                             .to_owned()
                     }
                 });
-                self.emit_terminal_error(&resolved_type, message)
+                self.emit_terminal_error(&resolved_type, &message)
             }
-        }
+        })
     }
 
     fn merge_usage(&mut self, incoming: IrUsage) {
@@ -533,6 +544,9 @@ impl AnthropicStreamOut {
         if self.blocks.get(&slot).is_some_and(|b| !b.closed) {
             return Vec::new();
         }
+        if self.had_structured_search && !self.blocks.contains_key(&slot) {
+            self.citable_text.insert(slot, String::new());
+        }
         let mut out = self.ensure_started();
         let index = self.next_index;
         self.next_index += 1;
@@ -585,28 +599,27 @@ impl AnthropicStreamOut {
         slot: usize,
         content_index: usize,
         annotation: &Value,
-    ) -> Vec<OutboundSseFrame> {
+    ) -> Result<Vec<OutboundSseFrame>> {
+        let text = self.citable_text.get(&slot).map_or("", String::as_str);
+        // A citation needs text in its own block, which is gone once closed.
         if self.had_structured_search
-            && let Some(citation) = annotation_to_anthropic_citation(annotation, "", 0)
+            && let Some(open) = self.blocks.get(&slot).filter(|open| !open.closed)
+            && let Some(citation) = annotation_to_anthropic_citation(annotation, text)
         {
-            let mut out = self.open_text_block(slot);
-            if let Some(open) = self.blocks.get(&slot) {
-                out.push(OutboundSseFrame::Event(SseEvent::new(
-                    "content_block_delta",
-                    json!({
-                        "type": "content_block_delta",
-                        "index": open.index,
-                        "delta": {
-                            "type": "citations_delta",
-                            "citation": citation,
-                        },
-                    }),
-                )));
-            }
-            return out;
+            return Ok(vec![OutboundSseFrame::Event(SseEvent::new(
+                "content_block_delta",
+                json!({
+                    "type": "content_block_delta",
+                    "index": open.index,
+                    "delta": {
+                        "type": "citations_delta",
+                        "citation": citation,
+                    },
+                }),
+            ))]);
         }
         let Some(source_link) = annotation_to_source_link(annotation) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let key = (slot, content_index);
         if self
@@ -614,24 +627,23 @@ impl AnthropicStreamOut {
             .get(&key)
             .is_some_and(|links| links.contains(&source_link))
         {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         if self
             .delivered_source_bytes
             .saturating_add(source_link.len())
             > MAX_SOURCE_LINK_BYTES
         {
-            return self.emit_terminal_error(
-                "invalid_request_error",
-                "Responses source links exceed the recovery budget".to_owned(),
-            );
+            return Err(DialectError::UnexpectedShape(
+                "Responses source links exceed the recovery budget",
+            ));
         }
         self.delivered_source_bytes += source_link.len();
         self.delivered_source_links
             .entry(key)
             .or_default()
             .push(source_link.clone());
-        self.emit_text_delta(slot, &source_link)
+        Ok(self.emit_text_delta(slot, &source_link))
     }
 
     fn open_reasoning_block(
@@ -643,6 +655,7 @@ impl AnthropicStreamOut {
             return Vec::new();
         }
         let mut out = self.ensure_started();
+        out.extend(self.close_text_blocks());
         let index = self.next_index;
         self.next_index += 1;
         let mut content_block = json!({ "type": "thinking", "thinking": "", "signature": "" });
@@ -758,57 +771,51 @@ impl AnthropicStreamOut {
         out
     }
 
-    fn on_tool_delta(&mut self, slot: usize, delta: &str) -> Vec<OutboundSseFrame> {
+    fn on_tool_delta(&mut self, slot: usize, delta: &str) -> Result<Vec<OutboundSseFrame>> {
         if delta.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let Some(open) = self.blocks.get_mut(&slot) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         if open.kind != OutBlockKind::ToolUse || open.closed || open.arguments_done {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         if open.tool_name == "Read" && !open.argument_buffer_overflowed {
             let new_len = open.argument_buffer.len().saturating_add(delta.len());
             if new_len <= MAX_BUFFERED_READ_ARGUMENT_BYTES {
                 open.argument_buffer.push_str(delta);
-                return Vec::new();
+                return Ok(Vec::new());
             }
             if new_len > MAX_SSE_EVENT_BYTES {
-                return self.emit_terminal_error(
-                    "api_error",
-                    "tool arguments exceeded stream byte limit".to_owned(),
-                );
+                return Err(ARGUMENTS_TOO_LARGE);
             }
             open.argument_buffer_overflowed = true;
             open.argument_buffer.push_str(delta);
             let flushed = open.argument_buffer.clone();
             let index = open.index;
-            return vec![OutboundSseFrame::Event(SseEvent::new(
+            return Ok(vec![OutboundSseFrame::Event(SseEvent::new(
                 "content_block_delta",
                 json!({
                     "type": "content_block_delta",
                     "index": index,
                     "delta": { "type": "input_json_delta", "partial_json": flushed },
                 }),
-            ))];
+            ))]);
         }
         if open.argument_buffer.len().saturating_add(delta.len()) > MAX_SSE_EVENT_BYTES {
-            return self.emit_terminal_error(
-                "api_error",
-                "tool arguments exceeded stream byte limit".to_owned(),
-            );
+            return Err(ARGUMENTS_TOO_LARGE);
         }
         open.argument_buffer.push_str(delta);
         let index = open.index;
-        vec![OutboundSseFrame::Event(SseEvent::new(
+        Ok(vec![OutboundSseFrame::Event(SseEvent::new(
             "content_block_delta",
             json!({
                 "type": "content_block_delta",
                 "index": index,
                 "delta": { "type": "input_json_delta", "partial_json": delta },
             }),
-        ))]
+        ))])
     }
 
     fn on_tool_done(
@@ -816,7 +823,7 @@ impl AnthropicStreamOut {
         slot: usize,
         final_arguments: Option<&str>,
         close_item: bool,
-    ) -> Vec<OutboundSseFrame> {
+    ) -> Result<Vec<OutboundSseFrame>> {
         let mut out = Vec::new();
         let read_tool = self.blocks.get(&slot).is_some_and(|open| {
             open.kind == OutBlockKind::ToolUse
@@ -824,26 +831,17 @@ impl AnthropicStreamOut {
                 && !open.argument_buffer_overflowed
         });
         if read_tool {
-            out.extend(self.finalize_read_arguments(slot, final_arguments));
-            if self.terminal_emitted {
-                return out;
-            }
+            out.extend(self.finalize_read_arguments(slot, final_arguments)?);
         } else if let Some(arguments) = final_arguments
             && let Some(open) = self.blocks.get_mut(&slot)
             && open.kind == OutBlockKind::ToolUse
             && !open.closed
         {
             if arguments.len() > MAX_SSE_EVENT_BYTES {
-                return self.emit_terminal_error(
-                    "api_error",
-                    "tool arguments exceeded stream byte limit".to_owned(),
-                );
+                return Err(ARGUMENTS_TOO_LARGE);
             }
             let Some(suffix) = arguments.strip_prefix(open.argument_buffer.as_str()) else {
-                return self.emit_terminal_error(
-                    "api_error",
-                    "completed tool arguments contradict emitted arguments".to_owned(),
-                );
+                return Err(ARGUMENTS_CONTRADICT);
             };
             let suffix = suffix.to_owned();
             open.arguments_done = true;
@@ -861,51 +859,90 @@ impl AnthropicStreamOut {
             }
         }
         if close_item {
+            self.check_input(slot)?;
             out.extend(self.close_block(slot));
         }
-        out
+        Ok(out)
+    }
+
+    /// The input of a finished call must form an object, because the client
+    /// parses it when the block stops.
+    fn check_input(&self, slot: usize) -> Result<()> {
+        match self.blocks.get(&slot) {
+            Some(open)
+                if open.kind == OutBlockKind::ToolUse
+                    && !open.closed
+                    && !is_object(&open.argument_buffer) =>
+            {
+                Err(NOT_AN_OBJECT)
+            }
+            _ => Ok(()),
+        }
     }
 
     fn finalize_read_arguments(
         &mut self,
         slot: usize,
         authoritative_arguments: Option<&str>,
-    ) -> Vec<OutboundSseFrame> {
+    ) -> Result<Vec<OutboundSseFrame>> {
         let Some(open) = self.blocks.get_mut(&slot) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         if open.kind != OutBlockKind::ToolUse || open.tool_name != "Read" || open.closed {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         if open.arguments_done && authoritative_arguments.is_none() {
-            return Vec::new();
+            return Ok(Vec::new());
+        }
+        if open.argument_buffer_overflowed {
+            return Ok(Vec::new());
         }
         let arguments = authoritative_arguments.unwrap_or(&open.argument_buffer);
-        let sanitized = (!open.argument_buffer_overflowed)
-            .then(|| sanitize_buffered_read_arguments(arguments))
-            .flatten();
+        // Input that is not a complete object is shown as it arrived, like
+        // the arguments of any other tool.
+        let arguments =
+            sanitize_buffered_read_arguments(arguments).unwrap_or_else(|| arguments.to_owned());
         if open.arguments_done {
-            if sanitized.as_deref() == Some(open.argument_buffer.as_str()) {
-                return Vec::new();
+            if arguments == open.argument_buffer {
+                return Ok(Vec::new());
             }
-            return self.emit_terminal_error(
-                "api_error",
-                "completed tool arguments contradict emitted arguments".to_owned(),
-            );
+            return Err(ARGUMENTS_CONTRADICT);
         }
-        let Some(arguments) = sanitized else {
-            return Vec::new();
-        };
         open.arguments_done = true;
         open.argument_buffer.clone_from(&arguments);
-        vec![OutboundSseFrame::Event(SseEvent::new(
+        Ok(vec![OutboundSseFrame::Event(SseEvent::new(
             "content_block_delta",
             json!({
                 "type": "content_block_delta",
                 "index": open.index,
                 "delta": { "type": "input_json_delta", "partial_json": arguments },
             }),
-        ))]
+        ))])
+    }
+
+    /// Open blocks as `(index, slot)`, in the order the client saw them start.
+    fn open_blocks(&self) -> Vec<(u64, usize)> {
+        let mut open: Vec<(u64, usize)> = self
+            .blocks
+            .iter()
+            .filter(|(_, block)| !block.closed)
+            .map(|(slot, block)| (block.index, *slot))
+            .collect();
+        open.sort_unstable();
+        open
+    }
+
+    /// Text after a search or a new thought belongs in a new block. A tool call
+    /// or thought stays open, because its remaining arguments or its signature
+    /// can only arrive in the same block.
+    fn close_text_blocks(&mut self) -> Vec<OutboundSseFrame> {
+        let mut out = Vec::new();
+        for (_, slot) in self.open_blocks() {
+            if self.blocks[&slot].kind == OutBlockKind::Text {
+                out.extend(self.close_block(slot));
+            }
+        }
+        out
     }
 
     fn close_block(&mut self, slot: usize) -> Vec<OutboundSseFrame> {
@@ -939,25 +976,18 @@ impl AnthropicStreamOut {
         out
     }
 
-    fn on_finish(&mut self, reason: IrStopReason) -> Vec<OutboundSseFrame> {
+    fn on_finish(&mut self, reason: IrStopReason) -> Result<Vec<OutboundSseFrame>> {
         let mut out = self.ensure_started();
-        let mut open_slots: Vec<(u64, usize)> = self
-            .blocks
-            .iter()
-            .filter(|(_, b)| !b.closed)
-            .map(|(slot, b)| (b.index, *slot))
-            .collect();
-        open_slots.sort_unstable();
-        for (_, slot) in open_slots {
+        for (_, slot) in self.open_blocks() {
             if self
                 .blocks
                 .get(&slot)
                 .is_some_and(|b| b.kind == OutBlockKind::ToolUse && b.tool_name == "Read")
             {
-                out.extend(self.finalize_read_arguments(slot, None));
-                if self.terminal_emitted {
-                    return out;
-                }
+                out.extend(self.finalize_read_arguments(slot, None)?);
+            }
+            if !reason.stops_early() {
+                self.check_input(slot)?;
             }
             out.extend(self.close_block(slot));
         }
@@ -990,18 +1020,12 @@ impl AnthropicStreamOut {
             "message_stop",
             json!({ "type": "message_stop" }),
         )));
-        out
+        Ok(out)
     }
 
-    fn emit_terminal_error(&mut self, error_type: &str, message: String) -> Vec<OutboundSseFrame> {
+    fn emit_terminal_error(&mut self, error_type: &str, message: &str) -> Vec<OutboundSseFrame> {
         self.terminal_emitted = true;
-        let mut open_blocks: Vec<(u64, usize)> = self
-            .blocks
-            .iter()
-            .filter(|(_, b)| !b.closed)
-            .map(|(slot, b)| (b.index, *slot))
-            .collect();
-        open_blocks.sort_unstable();
+        let open_blocks = self.open_blocks();
         let mut out = Vec::with_capacity(open_blocks.len() + 1);
         for (index, slot) in open_blocks {
             if let Some(open) = self.blocks.get_mut(&slot) {

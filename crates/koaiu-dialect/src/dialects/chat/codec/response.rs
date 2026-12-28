@@ -14,7 +14,9 @@ use crate::{
     ir::{
         IrAnnotation, IrCallSignature, IrOutputItem, IrOutputPart, IrOutputToolCall,
         IrReasoningReplay, IrResponse, IrStopReason, IrTerminalError, IrUsage,
+        joined_text::shift_range,
     },
+    tools::arguments::{INCOMPLETE, is_unfinished},
     translate::ResponseTranslator,
 };
 
@@ -211,20 +213,19 @@ pub(crate) fn decode_response(
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let arguments = non_empty_arguments(
-                function
-                    .get("arguments")
-                    .and_then(Value::as_str)
-                    .unwrap_or("{}")
-                    .to_owned(),
-            );
-            if let Err(error) =
-                response::validate_arguments(&reply.return_context, chat_name, &arguments)
-            {
-                if reason == IrStopReason::Failed {
-                    continue;
-                }
-                return Err(error);
+            let arguments = function
+                .get("arguments")
+                .and_then(Value::as_str)
+                .unwrap_or("{}")
+                .to_owned();
+            let unfinished = reason.stops_early() && is_unfinished(&arguments);
+            let arguments = if unfinished {
+                arguments
+            } else {
+                non_empty_arguments(arguments)
+            };
+            if !unfinished {
+                response::validate_arguments(&reply.return_context, chat_name, &arguments)?;
             }
             outputs.push(IrOutputItem::ToolCall(IrOutputToolCall {
                 item_id: Some(format!("fc_{idx}")),
@@ -236,7 +237,7 @@ pub(crate) fn decode_response(
                 name: chat_name.to_owned(),
                 arguments,
                 thought_signature: None,
-                status: Some("completed".to_owned()),
+                status: Some(if unfinished { INCOMPLETE } else { "completed" }.to_owned()),
             }));
         }
     }
@@ -295,11 +296,11 @@ pub(crate) fn encode_response(ir: IrResponse, reply: &ResponseTranslator) -> Res
                         } => {
                             let char_offset = content.chars().count();
                             content.push_str(&text);
-                            for ann in part_anns {
-                                annotations.push(chat_wire_annotation(&rebase_annotation_indices(
-                                    &ann.raw,
-                                    char_offset,
-                                )));
+                            for mut ann in part_anns {
+                                if ann.raw["type"] == "url_citation" {
+                                    shift_range(&mut ann.raw, char_offset);
+                                    annotations.push(chat_wire_annotation(&ann.raw));
+                                }
                             }
                             if let Some(entries) = part_logprobs {
                                 logprobs.extend(entries);
@@ -322,7 +323,8 @@ pub(crate) fn encode_response(ir: IrResponse, reply: &ResponseTranslator) -> Res
                     }
                     _ => call.call_id,
                 };
-                let arguments = if call.arguments.trim().is_empty() {
+                let unfinished = call.status.as_deref() == Some(INCOMPLETE);
+                let arguments = if call.arguments.trim().is_empty() && !unfinished {
                     "{}"
                 } else {
                     call.arguments.as_str()
@@ -365,6 +367,8 @@ pub(crate) fn encode_response(ir: IrResponse, reply: &ResponseTranslator) -> Res
                     None => {}
                 }
             }
+            // A Chat reply has no place for a search. Text in `content` that
+            // the model did not write could break its format.
             IrOutputItem::WebSearch { .. } => {}
         }
     }
@@ -507,27 +511,4 @@ fn chat_content_text(content: Option<&Value>) -> String {
             .join("\n\n"),
         _ => String::new(),
     }
-}
-
-fn rebase_annotation_indices(annotation: &Value, char_offset: usize) -> Value {
-    if char_offset == 0 {
-        return annotation.clone();
-    }
-    let mut cloned = annotation.clone();
-    let offset = u64::try_from(char_offset).unwrap_or(u64::MAX);
-    let bump = |obj: &mut Map<String, Value>| {
-        for key in ["start_index", "end_index"] {
-            if let Some(idx) = obj.get(key).and_then(Value::as_u64) {
-                obj.insert(key.to_owned(), Value::from(idx.saturating_add(offset)));
-            }
-        }
-    };
-    if let Some(obj) = cloned.as_object_mut() {
-        if let Some(nested) = obj.get_mut("url_citation").and_then(Value::as_object_mut) {
-            bump(nested);
-        } else {
-            bump(obj);
-        }
-    }
-    cloned
 }

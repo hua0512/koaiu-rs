@@ -1,13 +1,13 @@
 [package]
 name = "koaiu-models"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.101.0"
 description = "Offline model identifiers, capability facts and native limits"
 readme = "README.md"
 license = "MIT"
 publish = false
-include = ["src/**", "examples/**", "README.md", "LICENSE", "data/models_dev_capabilities.json", "PROVENANCE.md", "LICENSE.models.dev"]
+include = ["src/**", "examples/**", "README.md", "MIGRATION.md", "LICENSE", "data/models_dev_capabilities.json", "PROVENANCE.md", "LICENSE.models.dev"]
 
 [dependencies]
 jiff = { version = "1.0.1", default-features = false, features = ["std"] }

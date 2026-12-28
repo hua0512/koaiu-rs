@@ -1,17 +1,40 @@
 //! Item-completion, reasoning-replay extraction, and terminal recovery handlers
 //! for [`super::ResponsesStreamIn`].
 
+use std::borrow::Cow;
+
 use serde_json::{Value, json};
 
 use crate::{
-    dialects::responses,
+    dialects::responses::codec::{custom_arguments, reasoning_text},
     ir::{IrReasoningReplay, IrStopReason, TOOL_SEARCH_PROXY_NAME, stream::IrStreamEvent},
+    tools::arguments::{INCOMPLETE, is_unfinished},
     translate::MAX_SSE_EVENT_BYTES,
 };
 
 use super::{
     ResponsesSlotKind, ResponsesSlotState, ResponsesStreamIn, is_server_side_custom_tool_call,
 };
+
+/// Arguments of a call item in the form the other formats use.
+fn call_arguments(item: &Value) -> Cow<'_, str> {
+    if let Some(input) = item.get("input").and_then(Value::as_str) {
+        return custom_arguments(item, input).into();
+    }
+    item.get("arguments")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .into()
+}
+
+/// Whether the reply ended inside this call.
+fn is_cut_off(item: &Value) -> bool {
+    matches!(
+        item.get("type").and_then(Value::as_str),
+        Some("function_call" | "custom_tool_call")
+    ) && item.get("status").and_then(Value::as_str) == Some(INCOMPLETE)
+        && is_unfinished(&call_arguments(item))
+}
 
 impl ResponsesStreamIn {
     pub(super) fn on_item_done(&mut self, data: &Value) -> Vec<IrStreamEvent> {
@@ -40,6 +63,10 @@ impl ResponsesStreamIn {
             return out;
         }
 
+        if is_cut_off(item) {
+            out.extend(self.on_args_cut_off(slot, &call_arguments(item)));
+            return out;
+        }
         if let Some(arguments) = item.get("arguments").and_then(Value::as_str) {
             out.extend(self.handle_args_done(slot, arguments, true));
             if self.terminal_emitted {
@@ -57,6 +84,12 @@ impl ResponsesStreamIn {
         if item.get("type").and_then(Value::as_str) == Some("reasoning")
             || kind == Some(ResponsesSlotKind::Reasoning)
         {
+            if !already_closed {
+                out.extend(self.recover_reasoning(slot, item));
+                if self.terminal_emitted {
+                    return out;
+                }
+            }
             match self.extract_reasoning_replay(slot, item) {
                 Ok(Some(replay)) => {
                     if let Some(state) = self.slots.get_mut(&slot) {
@@ -112,7 +145,7 @@ impl ResponsesStreamIn {
             && let Some(parts) = item.get("content").and_then(Value::as_array)
         {
             for (content_index, part) in parts.iter().enumerate() {
-                out.extend(self.recover_part(slot, content_index, part, false));
+                out.extend(self.recover_part(slot, content_index, part));
                 if self.terminal_emitted {
                     return out;
                 }
@@ -162,6 +195,7 @@ impl ResponsesStreamIn {
                     id: search_id,
                     query,
                     hits,
+                    failed: crate::web_search::responses_search_failed(item),
                     rendered_text: search_text,
                 });
             }
@@ -316,7 +350,7 @@ impl ResponsesStreamIn {
                         "message" => {
                             if let Some(parts) = item.get("content").and_then(Value::as_array) {
                                 for (content_index, part) in parts.iter().enumerate() {
-                                    out.extend(self.recover_part(slot, content_index, part, true));
+                                    out.extend(self.recover_part(slot, content_index, part));
                                     if self.terminal_emitted {
                                         return out;
                                     }
@@ -373,11 +407,31 @@ impl ResponsesStreamIn {
                                     name,
                                     thought_signature,
                                 });
-                                out.push(IrStreamEvent::ToolCallDone {
-                                    slot,
-                                    final_arguments: Some(args),
-                                    close_item: true,
-                                });
+                                if is_cut_off(item) {
+                                    out.push(IrStreamEvent::ToolCallArgsDelta {
+                                        slot,
+                                        delta: args,
+                                    });
+                                    out.push(IrStreamEvent::ToolCallIncomplete { slot });
+                                } else {
+                                    out.push(IrStreamEvent::ToolCallDone {
+                                        slot,
+                                        final_arguments: Some(args),
+                                        close_item: true,
+                                    });
+                                }
+                            } else if is_cut_off(item) {
+                                out.extend(self.on_args_cut_off(slot, &call_arguments(item)));
+                            } else if let Some(args) = item
+                                .get("arguments")
+                                .and_then(Value::as_str)
+                                .filter(|args| !args.is_empty())
+                                && self.slots.get(&slot).is_some_and(|state| !state.closed)
+                            {
+                                out.extend(self.handle_args_done(slot, args, true));
+                            }
+                            if self.terminal_emitted {
+                                return out;
                             }
                         }
                         "custom_tool_call" if !is_server_side_custom_tool_call(item) => {
@@ -427,7 +481,7 @@ impl ResponsesStreamIn {
                                     .get("input")
                                     .and_then(Value::as_str)
                                     .unwrap_or_default();
-                                let wrapped = json!({ "input": input }).to_string();
+                                let wrapped = custom_arguments(item, input);
                                 if let Err(msg) = self.charge_arguments_bytes(wrapped.len()) {
                                     return self.fail("malformed_tool_arguments", msg);
                                 }
@@ -451,10 +505,14 @@ impl ResponsesStreamIn {
                                     slot,
                                     delta: wrapped.clone(),
                                 });
-                                out.push(IrStreamEvent::ToolCallDone {
-                                    slot,
-                                    final_arguments: Some(wrapped),
-                                    close_item: true,
+                                out.push(if is_cut_off(item) {
+                                    IrStreamEvent::ToolCallIncomplete { slot }
+                                } else {
+                                    IrStreamEvent::ToolCallDone {
+                                        slot,
+                                        final_arguments: Some(wrapped),
+                                        close_item: true,
+                                    }
                                 });
                             }
                         }
@@ -505,20 +563,7 @@ impl ResponsesStreamIn {
                                 if let Err(msg) = self.ensure_slot_capacity(slot) {
                                     return self.fail("invalid_response_text", msg);
                                 }
-                                let text = item
-                                    .get("summary")
-                                    .and_then(Value::as_array)
-                                    .map(|parts| {
-                                        parts
-                                            .iter()
-                                            .filter_map(|p| p.get("text").and_then(Value::as_str))
-                                            .collect::<String>()
-                                    })
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or_else(|| {
-                                        responses::visible_reasoning_parts(item.get("content"))
-                                            .collect::<String>()
-                                    });
+                                let text = reasoning_text(item);
                                 self.slots.insert(
                                     slot,
                                     ResponsesSlotState {
@@ -545,11 +590,19 @@ impl ResponsesStreamIn {
                                     replay,
                                     close_item: true,
                                 });
-                            } else if let Some(replay) = replay
-                                && let Some(state) = self.slots.get_mut(&slot)
-                            {
-                                state.emitted_replay = Some(replay.clone());
-                                out.push(IrStreamEvent::ReasoningReplay { slot, replay });
+                            } else {
+                                if self.slots.get(&slot).is_some_and(|state| !state.closed) {
+                                    out.extend(self.recover_reasoning(slot, item));
+                                    if self.terminal_emitted {
+                                        return out;
+                                    }
+                                }
+                                if let Some(replay) = replay
+                                    && let Some(state) = self.slots.get_mut(&slot)
+                                {
+                                    state.emitted_replay = Some(replay.clone());
+                                    out.push(IrStreamEvent::ReasoningReplay { slot, replay });
+                                }
                             }
                         }
                         "web_search_call" if !self.slots.contains_key(&slot) => {
@@ -574,6 +627,7 @@ impl ResponsesStreamIn {
                                 id: crate::web_search::responses_search_id(item).map(str::to_owned),
                                 query,
                                 hits,
+                                failed: crate::web_search::responses_search_failed(item),
                                 rendered_text: crate::web_search::responses_search_text(item),
                             });
                         }
@@ -592,6 +646,16 @@ impl ResponsesStreamIn {
             .collect();
         open_slots.sort_unstable();
         for slot in open_slots {
+            // The provider never finished this call.
+            if event_kind == "response.incomplete"
+                && let Some(state) = self.slots.get(&slot)
+                && state.kind == ResponsesSlotKind::FunctionCall
+                && !state.arguments_done
+                && is_unfinished(&state.arguments_buffer)
+            {
+                out.extend(self.on_args_cut_off(slot, ""));
+                continue;
+            }
             if let Some(state) = self.slots.get_mut(&slot) {
                 state.closed = true;
                 match state.kind {

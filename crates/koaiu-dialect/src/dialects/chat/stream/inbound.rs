@@ -24,10 +24,14 @@ use crate::{
         },
     },
     sse::SseEvent,
+    tools::arguments::is_unfinished,
     translate::MAX_SSE_EVENT_BYTES,
 };
 
 use super::MAX_CHAT_STREAM_SLOTS;
+
+const MAX_REASONING_ITEMS: usize = 128;
+
 #[derive(Debug)]
 struct StreamChatToolCall {
     slot: usize,
@@ -68,7 +72,8 @@ pub(crate) struct ChatStreamIn {
     completed_sent: bool,
     next_slot: usize,
     reasoning_slot: Option<usize>,
-    reasoning_done: bool,
+    /// Reasoning can continue after a part of the answer, as a new item.
+    reasoning_items: usize,
     think_tags: ThinkTagSplitter,
     message_slot: Option<usize>,
     tool_calls: BTreeMap<u64, StreamChatToolCall>,
@@ -96,7 +101,7 @@ impl ChatStreamIn {
             completed_sent: false,
             next_slot: 0,
             reasoning_slot: None,
-            reasoning_done: false,
+            reasoning_items: 0,
             think_tags: ThinkTagSplitter::default(),
             message_slot: None,
             tool_calls: BTreeMap::new(),
@@ -340,7 +345,9 @@ impl ChatStreamIn {
             )
             .into());
         }
-        if self.error.is_none() {
+        let stops_early =
+            self.error.is_some() || self.finish_reason.is_some_and(IrStopReason::stops_early);
+        if !stops_early {
             self.validate_tool_call_arguments()?;
         }
 
@@ -352,7 +359,7 @@ impl ChatStreamIn {
         if !flushed.text.is_empty() {
             self.push_content_text(flushed.text, None, &mut out);
         }
-        self.close_reasoning(&mut out);
+        self.finish_reasoning(&mut out);
 
         if let Some(slot) = self.message_slot.take() {
             out.push(IrStreamEvent::TextDone {
@@ -364,6 +371,13 @@ impl ChatStreamIn {
 
         // Flush and close all tool calls in deterministic index order.
         for call in self.tool_calls.values_mut() {
+            if stops_early && !call.is_custom && is_unfinished(&call.arguments) {
+                call.announce(false, &mut out);
+                if call.announced {
+                    out.push(IrStreamEvent::ToolCallIncomplete { slot: call.slot });
+                }
+                continue;
+            }
             call.announce(true, &mut out);
             let arguments = std::mem::take(&mut call.arguments);
             let arguments = if call.is_custom {
@@ -456,18 +470,21 @@ impl ChatStreamIn {
     }
 
     fn push_reasoning_text(&mut self, text: &str, out: &mut Vec<IrStreamEvent>) -> Result<()> {
-        if self.reasoning_slot.is_none() && !self.reasoning_done {
-            let slot = self.alloc_slot();
-            self.reasoning_slot = Some(slot);
-            out.push(IrStreamEvent::ReasoningStart { slot, replay: None });
-        }
-        if let Some(slot) = self.reasoning_slot {
-            self.charge_bytes(text.len())?;
-            out.push(IrStreamEvent::ReasoningDelta {
-                slot,
-                text: text.to_owned(),
-            });
-        }
+        self.charge_bytes(text.len())?;
+        let slot = match self.reasoning_slot {
+            Some(slot) => slot,
+            None => {
+                let slot = self.alloc_slot();
+                self.reasoning_slot = Some(slot);
+                self.reasoning_items += 1;
+                out.push(IrStreamEvent::ReasoningStart { slot, replay: None });
+                slot
+            }
+        };
+        out.push(IrStreamEvent::ReasoningDelta {
+            slot,
+            text: text.to_owned(),
+        });
         Ok(())
     }
 
@@ -494,11 +511,18 @@ impl ChatStreamIn {
         })
     }
 
+    /// End the current thought before other output. The last item that fits
+    /// stays open, so that it can take all reasoning that is still to come.
     fn close_reasoning(&mut self, out: &mut Vec<IrStreamEvent>) {
+        if self.reasoning_items < MAX_REASONING_ITEMS {
+            self.finish_reasoning(out);
+        }
+    }
+
+    fn finish_reasoning(&mut self, out: &mut Vec<IrStreamEvent>) {
         let Some(slot) = self.reasoning_slot.take() else {
             return;
         };
-        self.reasoning_done = true;
         out.push(IrStreamEvent::ReasoningDone {
             slot,
             final_text: None,

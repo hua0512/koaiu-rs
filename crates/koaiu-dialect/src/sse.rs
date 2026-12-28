@@ -589,17 +589,22 @@ impl SseEvent {
 ///
 /// Supply a single, already framed UTF-8 block. This helper has no byte limit.
 /// Enforce a cap including the separator before decoding text or calling
-/// either block helper. For untrusted chunks, use [SseDecoder].
+/// this helper. For untrusted chunks, use [SseDecoder].
 ///
 /// ```
-/// use koaiu_dialect::sse::{parse_sse_block, parse_sse_block_events};
+/// use koaiu_dialect::sse::parse_sse_block_events;
 /// use koaiu_dialect::translate::MAX_SSE_EVENT_BYTES;
 ///
 /// let bytes = b"data: {}\n\n";
 /// assert!(bytes.len() <= MAX_SSE_EVENT_BYTES);
 /// let block = std::str::from_utf8(bytes).unwrap();
 /// let events = parse_sse_block_events(block).unwrap();
-/// assert_eq!(events, vec![parse_sse_block(block).unwrap()]);
+/// // One block can hold several documents. Match the exact count when one
+/// // is required. Taking the first would silently discard the others.
+/// let [event] = events.as_slice() else {
+///     panic!("expected exactly one event");
+/// };
+/// assert_eq!(event.data, serde_json::json!({}));
 /// ```
 ///
 /// Returns `None` for blocks with no `data:` line (for example, a keepalive
@@ -610,17 +615,6 @@ pub fn parse_sse_block_events(block: &str) -> Option<Vec<SseEvent>> {
     let fields = parse_sse_fields(block, true);
     // The `[DONE]` sentinel (OpenAI) is not JSON; let the caller decide.
     parse_data_documents(fields.data.as_deref()?, fields.event_name).ok()
-}
-
-/// Parses a block that is expected to contain exactly one logical SSE event.
-///
-/// Supply one pre-bounded UTF-8 block, counting the separator against the
-/// byte cap. This helper has no byte limit. See [`parse_sse_block_events`]
-/// for an example and for blocks containing concatenated Responses documents.
-#[must_use]
-pub fn parse_sse_block(block: &str) -> Option<SseEvent> {
-    let mut events = parse_sse_block_events(block)?;
-    (events.len() == 1).then(|| events.remove(0))
 }
 
 /// Serialize a typed payload directly into `out`, including the trailing blank

@@ -1,6 +1,8 @@
 //! Meta Model API (Muse & SAM) model catalog, profiles, and effort normalization.
 
-use crate::ingress::final_model_segment;
+use crate::{
+    EffortFit, NativeLimits, capabilities::canonical_effort, ingress::final_model_segment,
+};
 
 const FULL_EFFORT_LEVELS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
 const XHIGH_EFFORT_LEVELS: &[&str] = &["minimal", "low", "medium", "high", "xhigh"];
@@ -337,56 +339,34 @@ pub fn is_contributor_model(model: &str) -> bool {
 
 /// Canonical reference model ID for known Meta models.
 #[must_use]
-pub fn canonical_reference_model(model: &str) -> Option<&'static str> {
+pub(crate) fn canonical_reference_model(model: &str) -> Option<&'static str> {
     profile(model).map(|entry| entry.canonical_model)
 }
 
-/// Documented context window for known Meta text/vision models.
-#[must_use]
-pub fn context_window(model: &str) -> Option<u64> {
-    profile(model)
-        .filter(|entry| entry.context_window > 0)
-        .map(|entry| entry.context_window)
+pub(crate) fn limits(model: &str) -> Option<NativeLimits> {
+    let entry = profile(model)?;
+    Some(NativeLimits::new(
+        Some(entry.context_window),
+        Some(entry.max_output_tokens),
+    ))
 }
 
-/// Documented maximum output tokens for known Meta text/vision models.
-#[must_use]
-pub fn max_output_tokens(model: &str) -> Option<u64> {
-    profile(model)
-        .filter(|entry| entry.max_output_tokens > 0)
-        .map(|entry| entry.max_output_tokens)
-}
-
-/// Normalizes an OpenAI-style reasoning-effort string (`minimal`..`max`) for `model`.
-///
-/// Models without `max` effort support (`muse-spark-1.1`, `muse-spark-1.2`,
-/// `muse-spark-1.2-contributor`, `muse-spark-1.3-contributor`) clamp `"max"` to `"xhigh"`.
-/// Returns `None` for `"none"` (rejected by Meta reasoning models) or unrecognized values.
-#[must_use]
-pub fn normalize_reasoning_effort(raw: &str, model: &str) -> Option<&'static str> {
-    let supports_max = profile(model).map_or_else(
+/// Meta's reasoning models reject `none`. Models without `max` stop at `xhigh`.
+pub(crate) fn effort(model: &str, label: &str) -> Option<EffortFit> {
+    if !is_reasoning_text_model(model) {
+        return None;
+    }
+    let profile = profile(model);
+    let supports_max = profile.map_or_else(
         || !is_contributor_model(model),
         |entry| entry.supports_max_effort,
     );
-    match crate::ingress::lowercase(raw.trim()).as_ref() {
-        "minimal" => Some("minimal"),
-        "low" => Some("low"),
-        "medium" => Some("medium"),
-        "high" => Some("high"),
-        "xhigh" | "extrahigh" | "extra-high" | "extra_high" => Some("xhigh"),
-        "max" => Some(if supports_max { "max" } else { "xhigh" }),
-        _ => None,
-    }
-}
-
-/// Normalizes an Anthropic `output_config.effort` string (`low`..`max`) for `model`.
-///
-/// Meta's `/v1/messages` endpoint rejects `"minimal"` (mapped to `"low"`) and rejects
-/// `"max"` on models that cap at `"xhigh"`.
-#[must_use]
-pub fn normalize_anthropic_effort(raw: &str, model: &str) -> Option<&'static str> {
-    match normalize_reasoning_effort(raw, model)? {
-        "minimal" => Some("low"),
-        other => Some(other),
-    }
+    let level = match canonical_effort(label) {
+        Some("none") => return Some(EffortFit::Unsupported),
+        Some("max") if !supports_max => "xhigh",
+        Some(level) => level,
+        None if profile.is_some() => return Some(EffortFit::Unsupported),
+        None => return Some(EffortFit::Unknown),
+    };
+    Some(EffortFit::from_rule(label, level, profile.is_some()))
 }

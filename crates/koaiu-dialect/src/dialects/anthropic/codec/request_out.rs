@@ -127,16 +127,19 @@ pub(crate) fn encode_request(
         .and_then(Value::as_str)
         .is_some_and(|kind| matches!(kind, "any" | "tool"));
 
-    let claude_profile = koaiu_models::anthropic::profile(&ir.model);
+    let facts = &options.model_facts;
+    let rules_model = facts.rules(&ir.model);
+    let claude_profile = koaiu_models::anthropic::profile(rules_model);
     let adaptive_survives_forced_tool =
         claude_profile.is_some_and(|profile| profile.adaptive_thinking_survives_forced_tool_choice);
-    let rejects_sampling_controls = claude_profile.is_some_and(|profile| {
-        profile.sampling == koaiu_models::anthropic::ClaudeSamplingContract::NoSamplingControls
-    });
+    let rejects_sampling_controls = facts.sampling_controls != Some(true)
+        && claude_profile.is_some_and(|profile| {
+            profile.sampling == koaiu_models::anthropic::ClaudeSamplingContract::NoSamplingControls
+        });
 
     let mut extra = Map::new();
     let mut thinking =
-        encode_model_thinking(ir.source, &ir.model, ir.thinking.as_ref(), &mut extra)?;
+        encode_model_thinking(ir.source, rules_model, ir.thinking.as_ref(), &mut extra)?;
     if tool_choice_forces_tool
         && thinking
             .as_ref()
@@ -954,4 +957,33 @@ fn take_next_result_after(
         matches.pop_front();
     }
     matches.pop_front().map(|(_, block)| block)
+}
+
+impl crate::ir::controls::CarriesControl for anthropic::Request {
+    fn carries(&self, path: &'static str, control: &crate::ir::controls::Control) -> bool {
+        use crate::ir::controls::{Control, carries_metadata};
+        let _ = path;
+        match control {
+            Control::Temperature => self.temperature.is_some(),
+            Control::TopP => self.top_p.is_some(),
+            Control::TopK => self.top_k.is_some(),
+            // Thinking is off unless it is requested.
+            Control::Reasoning { off } => *off || self.thinking.is_some(),
+            Control::OutputFormat => self
+                .extra
+                .get("output_config")
+                .is_some_and(|config| config.get("format").is_some()),
+            Control::ServiceTier => self.extra.contains_key("service_tier"),
+            Control::Metadata { entries } => carries_metadata(self.metadata.as_ref(), *entries),
+            Control::MaxToolCalls => self.tools.iter().any(|tool| tool.get("max_uses").is_some()),
+            Control::PresencePenalty
+            | Control::FrequencyPenalty
+            | Control::Verbosity
+            | Control::Logprobs
+            | Control::TopLogprobs
+            | Control::Store(_)
+            | Control::Field
+            | Control::Unrecognized(_) => false,
+        }
+    }
 }

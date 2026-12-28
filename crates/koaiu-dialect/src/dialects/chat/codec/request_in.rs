@@ -7,7 +7,7 @@ use serde_json::Value;
 use crate::{
     Dialect, DialectError, Result,
     diagnostics::ConversionCode,
-    dialects::chat::{ChatContent, Request},
+    dialects::chat::{ChatContent, Message, Request},
     ir::{
         IrAllowedToolsMode, IrCallSignature, IrContentPart, IrCustomToolFormat, IrExtraControls,
         IrInputItem, IrMedia, IrMediaKind, IrMediaSource, IrOpenAiControls, IrOutputFormat,
@@ -25,8 +25,10 @@ pub(crate) fn decode_request(
     let req: Request = body
         .decode()
         .map_err(|_| DialectError::InvalidJson("chat request"))?;
+    let requested = crate::ir::controls::RequestedControls::from_chat(&req);
 
     let replay = ChatReplay { target, options };
+    let mut own_ids = replay.own_ids(&req.messages)?;
     let mut used_call_ids = req
         .messages
         .iter()
@@ -40,6 +42,7 @@ pub(crate) fn decode_request(
             let own = crate::reasoning::strip_chat_signed_id(raw);
             Some(own.to_owned())
         })
+        .chain(own_ids.values().cloned())
         .collect::<HashSet<_>>();
     let mut pending_calls = HashMap::<String, IrToolCallKind>::new();
     // Tracks unanswered calls from the immediately preceding assistant turn so
@@ -110,7 +113,10 @@ pub(crate) fn decode_request(
                 }
                 for (call_idx, call) in message.tool_calls.into_iter().enumerate() {
                     let call_path = format!("{msg_path}/tool_calls/{call_idx}");
-                    let identity = replay.tool(&call, &call_path)?;
+                    let mut identity = replay.tool(&call, &call_path)?;
+                    if let Some(own_id) = own_ids.remove(&(msg_idx, Some(call_idx))) {
+                        identity.0 = Some(own_id);
+                    }
                     if let Some((tc, synthesized)) = decode_chat_tool_call(
                         call,
                         msg_idx,
@@ -173,7 +179,7 @@ pub(crate) fn decode_request(
                     } else {
                         match message.tool_call_id {
                             Some(raw_id) if !raw_id.trim().is_empty() => {
-                                let id = crate::reasoning::strip_chat_signed_id(&raw_id).to_owned();
+                                let id = own_ids.remove(&(msg_idx, None)).unwrap_or(raw_id);
                                 let kind = pending_calls.remove(&id).ok_or(
                                     DialectError::UnexpectedShape(
                                         "Chat tool result has no unanswered call",
@@ -379,6 +385,7 @@ pub(crate) fn decode_request(
             ..Default::default()
         },
         web_search,
+        requested,
     })
 }
 
@@ -706,6 +713,9 @@ fn decode_chat_user_message(content: ChatContent, path: String) -> Option<IrInpu
     }
 }
 
+/// A message, and the call in it. Without a call it is a result.
+type IdPosition = (usize, Option<usize>);
+
 struct ChatReplay<'a> {
     target: Dialect,
     options: &'a RequestOptions,
@@ -720,6 +730,25 @@ impl ChatReplay<'_> {
             ConversionCode::UnresolvedHistory,
         )
         .into()
+    }
+
+    /// The IDs that change when their signatures go into a field of their own.
+    /// Two calls never get the same ID, and results follow their calls.
+    fn own_ids(&self, messages: &[Message]) -> Result<HashMap<IdPosition, String>> {
+        let ids = messages.iter().enumerate().flat_map(|(at, message)| {
+            let calls = message.tool_calls.iter().enumerate();
+            let calls = calls.filter_map(move |(index, call)| {
+                Some(((at, Some(index)), call.get("id")?.as_str()?, true))
+            });
+            let result = message.tool_call_id.as_deref();
+            calls.chain(result.map(|id| ((at, None), id, false)))
+        });
+        // A blank ID counts as none, and position decides.
+        let ids = ids.filter(|(_, id, _)| !id.trim().is_empty()).collect();
+        match crate::reasoning::unsigned_chat_ids(ids) {
+            Ok(renamed) => Ok(renamed.into_iter().collect()),
+            Err((at, _)) => Err(self.unresolved(&format!("/messages/{at}"), "tool_call_id")),
+        }
     }
 
     fn resolve(

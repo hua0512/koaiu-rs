@@ -84,6 +84,8 @@ pub(crate) fn decode_request(
         }
     }
 
+    let requested = crate::ir::controls::RequestedControls::from_responses(&req);
+
     // Collect declared, `additional_tools`, and `tool_search_output` declarations
     // while retaining each entry's source path for semantic-loss error reporting.
     let mut raw_effective_tools = req.tools;
@@ -165,9 +167,21 @@ pub(crate) fn decode_request(
             let mut decoded = Vec::with_capacity(items.len());
             for (index, item) in items.into_iter().enumerate() {
                 let path = format!("/input/{index}");
-                if let Some(ir_item) = decode_input_item(item, path)? {
-                    decoded.push(ir_item);
-                }
+                let is_search = matches!(&item, Item::Unknown(value)
+                    if crate::web_search::is_portable_search_item(value));
+                let Some(ir_item) = decode_input_item(item, path)? else {
+                    continue;
+                };
+                // GenerateContent names its searches at the end of a reply, but
+                // results have to follow their calls. The search came first.
+                let is_call = |item: &IrInputItem| matches!(item, IrInputItem::ToolCall(_));
+                let at = if is_search {
+                    let last = decoded.iter().rposition(|item| !is_call(item));
+                    last.map_or(0, |last| last + 1)
+                } else {
+                    decoded.len()
+                };
+                decoded.insert(at, ir_item);
             }
             decoded
         }
@@ -264,6 +278,7 @@ pub(crate) fn decode_request(
         stream: req.stream,
         extra_controls,
         web_search,
+        requested,
     })
 }
 

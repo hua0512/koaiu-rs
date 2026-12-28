@@ -13,13 +13,14 @@ use crate::{
     },
     ir::{
         IrAnnotation, IrCallSignature, IrOutputItem, IrOutputPart, IrOutputToolCall,
-        IrReasoningReplay, IrResponse, IrStopReason, IrTerminalError, IrUsage,
+        IrReasoningReplay, IrResponse, IrStopReason, IrTerminalError, IrUsage, IrWebSearchHit,
         TOOL_SEARCH_PROXY_NAME, restored_tool_output_item,
     },
+    tools::arguments::{INCOMPLETE, is_unfinished},
     translate::ResponseTranslator,
 };
 
-use super::{string_extra, summary_text};
+use super::{custom_arguments, string_extra, summary_text};
 
 pub(crate) fn decode_response(
     value: Value,
@@ -45,6 +46,7 @@ pub(crate) fn decode_response(
         .filter(|value| !value.is_empty())
         .map(str::to_owned);
 
+    let stops_early = resp.status == INCOMPLETE || resp.status == "failed" || terminal.is_some();
     let mut outputs = Vec::new();
     let mut has_tool_call = false;
     for item in resp.output {
@@ -113,13 +115,16 @@ pub(crate) fn decode_response(
                 has_tool_call = true;
                 let thought_signature =
                     projection.tool_signature(extra.get("thought_signature"))?;
+                let status = string_extra(&extra, "status").or_else(|| {
+                    (stops_early && is_unfinished(&arguments)).then(|| INCOMPLETE.to_owned())
+                });
                 outputs.push(IrOutputItem::ToolCall(IrOutputToolCall {
                     item_id: string_extra(&extra, "id"),
                     call_id,
                     name,
                     arguments,
                     thought_signature,
-                    status: string_extra(&extra, "status"),
+                    status,
                 }));
             }
             Item::Known(KnownItem::Reasoning {
@@ -174,7 +179,7 @@ pub(crate) fn decode_response(
                         .unwrap_or_default()
                         .to_owned();
                     let input = raw.get("input").and_then(Value::as_str).unwrap_or_default();
-                    let arguments = json!({ "input": input }).to_string();
+                    let arguments = custom_arguments(&raw, input);
                     let thought_signature =
                         projection.tool_signature(raw.get("thought_signature"))?;
                     outputs.push(IrOutputItem::ToolCall(IrOutputToolCall {
@@ -212,11 +217,13 @@ pub(crate) fn decode_response(
                 let search_id = crate::web_search::responses_search_id(&raw).map(str::to_owned);
                 let structured = crate::web_search::responses_search_structured(&raw);
                 let rendered = crate::web_search::responses_search_text(&raw);
+                let failed = crate::web_search::responses_search_failed(&raw);
                 if let Some((query, hits)) = structured {
                     outputs.push(IrOutputItem::WebSearch {
                         id: search_id,
                         query,
                         hits,
+                        failed,
                         rendered_text: rendered,
                     });
                 } else if let Some(rendered) = rendered {
@@ -224,6 +231,7 @@ pub(crate) fn decode_response(
                         id: search_id,
                         query: None,
                         hits: Vec::new(),
+                        failed,
                         rendered_text: Some(rendered),
                     });
                 } else if search_id.is_some() {
@@ -231,6 +239,7 @@ pub(crate) fn decode_response(
                         id: search_id,
                         query: None,
                         hits: Vec::new(),
+                        failed,
                         rendered_text: None,
                     });
                 } else if let Some(text) = raw
@@ -367,6 +376,30 @@ fn decode_responses_usage(usage: responses::Usage) -> IrUsage {
         web_search_requests: None,
         web_fetch_requests: None,
     }
+}
+
+/// The `web_search_call` item for a search of another provider.
+pub(crate) fn web_search_item(
+    id: &str,
+    query: &str,
+    hits: &[IrWebSearchHit],
+    failed: bool,
+) -> Value {
+    let queries = query.split("; ").map(str::trim).filter(|q| !q.is_empty());
+    let sources = hits
+        .iter()
+        .map(|hit| json!({ "type": "url", "url": hit.url }));
+    json!({
+        "type": "web_search_call",
+        "id": id,
+        "status": if failed { "failed" } else { "completed" },
+        "action": {
+            "type": "search",
+            "query": query,
+            "queries": queries.collect::<Vec<_>>(),
+            "sources": sources.collect::<Vec<_>>(),
+        },
+    })
 }
 
 pub(crate) fn encode_response(
@@ -522,31 +555,13 @@ pub(crate) fn encode_response(
                 id,
                 query,
                 hits,
+                failed,
                 rendered_text,
             } => {
                 if query.is_some() || !hits.is_empty() {
-                    let query_str = query.unwrap_or_default();
-                    let queries: Vec<&str> = query_str
-                        .split("; ")
-                        .map(str::trim)
-                        .filter(|q| !q.is_empty())
-                        .collect();
-                    let sources: Vec<Value> = hits
-                        .into_iter()
-                        .map(|hit| json!({ "type": "url", "url": hit.url }))
-                        .collect();
                     let ws_id = id.unwrap_or_else(|| format!("ws_{item_idx}"));
-                    output.push(json!({
-                        "type": "web_search_call",
-                        "id": ws_id,
-                        "status": "completed",
-                        "action": {
-                            "type": "search",
-                            "query": query_str,
-                            "queries": queries,
-                            "sources": sources,
-                        },
-                    }));
+                    let query = query.unwrap_or_default();
+                    output.push(web_search_item(&ws_id, &query, &hits, failed));
                 } else if let Some(text) = rendered_text {
                     output.push(json!({
                         "type": "message",

@@ -1,6 +1,6 @@
 //! Mistral AI model catalog, published profiles, and reasoning-effort clamping.
 
-use crate::ingress::final_model_segment;
+use crate::{EffortFit, NativeLimits, ingress::final_model_segment};
 
 const TEXT_AND_IMAGE_MODALITIES: &[&str] = &["text", "image"];
 
@@ -234,21 +234,9 @@ pub(crate) fn supports_max_effort(model: &str) -> bool {
     profile(model).is_some_and(|entry| entry.effort_policy.supports_max_effort())
 }
 
-/// Documented maximum output tokens for cataloged Mistral models.
-#[must_use]
-pub fn max_output_tokens(model: &str) -> Option<u64> {
-    profile(model).map(|entry| entry.max_output_tokens)
-}
-
-/// Clamps unsupported reasoning-effort values for first-party Mistral models.
-///
-/// Returns `Some(clamped)` only when `raw` is rejected by `model` and must be
-/// rewritten; returns `None` when `raw` is accepted verbatim or `model` has no
-/// first-party Mistral effort restriction.
-#[must_use]
-pub fn clamp_reasoning_effort(raw: &str, model: &str) -> Option<&'static str> {
+fn effort_policy(model: &str) -> Option<MistralEffortPolicy> {
     let base = base_segment(model)?;
-    let policy = MISTRAL_CATALOG
+    MISTRAL_CATALOG
         .iter()
         .find(|entry| entry.matches_family(base))
         .map(|entry| entry.effort_policy)
@@ -256,6 +244,21 @@ pub fn clamp_reasoning_effort(raw: &str, model: &str) -> Option<&'static str> {
             LEGACY_EFFORT_POLICIES.iter().find_map(|&(prefix, policy)| {
                 matches_prefix_boundary(base, prefix).then_some(policy)
             })
-        })?;
-    policy.clamp(raw)
+        })
+}
+
+pub(crate) fn limits(model: &str) -> Option<NativeLimits> {
+    let entry = profile(model)?;
+    Some(NativeLimits::new(
+        Some(entry.context_window),
+        Some(entry.max_output_tokens),
+    ))
+}
+
+pub(crate) fn effort(model: &str, label: &str) -> Option<EffortFit> {
+    let policy = effort_policy(model)?;
+    Some(match policy.clamp(label) {
+        Some(level) => EffortFit::Substituted(level),
+        None => EffortFit::from_levels(label, policy.effort_levels()),
+    })
 }

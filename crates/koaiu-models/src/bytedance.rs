@@ -625,12 +625,6 @@ pub fn canonical_image_model(
     Some(crate::ingress::lowercase(trimmed))
 }
 
-/// Whether a Seedream model supports native Ark SSE streaming (`stream: true`).
-#[must_use]
-pub fn seedream_supports_streaming(model: &str) -> bool {
-    seedream_profile(model).is_some_and(|profile| profile.supports_streaming)
-}
-
 /// Returns the canonical model identifier for versioned Seedance / Seedream SKUs.
 #[must_use]
 pub fn canonical_model(model: &str) -> Option<&'static str> {

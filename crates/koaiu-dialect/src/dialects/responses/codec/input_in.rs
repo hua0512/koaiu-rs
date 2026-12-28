@@ -182,10 +182,28 @@ fn decode_unknown_input_item(value: Value, path: String) -> Result<Option<IrInpu
             kind: IrNativeHistoryKind::ItemReference,
             source_path: path,
         })),
-        ResponsesInputItemKind::WebSearchCall => Ok(Some(IrInputItem::NativeHistory {
-            kind: IrNativeHistoryKind::WebSearchCall,
-            source_path: path,
-        })),
+        ResponsesInputItemKind::WebSearchCall => {
+            let item = Value::Object(object);
+            let text = crate::web_search::is_portable_search_item(&item)
+                .then(|| crate::web_search::responses_search_text(&item))
+                .flatten();
+            Ok(Some(match text {
+                Some(text) => IrInputItem::Message {
+                    role: IrRole::Assistant,
+                    parts: vec![IrContentPart::Text {
+                        text,
+                        cache_control: None,
+                    }],
+                    preserve_empty_text: false,
+                    was_plain_text: false,
+                    source_path: path,
+                },
+                None => IrInputItem::NativeHistory {
+                    kind: IrNativeHistoryKind::WebSearchCall,
+                    source_path: path,
+                },
+            }))
+        }
         ResponsesInputItemKind::Compaction => {
             let native_kind = if kind_str == "compaction_trigger" {
                 IrNativeHistoryKind::UnsupportedResponsesItem

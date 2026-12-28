@@ -9,14 +9,14 @@ use crate::{
     dialects::gemini::{
         self, Content, FunctionCall, Part,
         grounding::{
-            attach_grounding_annotations, collect_grounding_annotation, grounding_citations,
-            grounding_search,
+            GroundingMetadata, attach_grounding_annotations, grounding_citations, grounding_search,
         },
     },
     ir::{
         IrCallSignature, IrOutputItem, IrOutputPart, IrOutputToolCall, IrReasoningReplay,
         IrResponse, IrStopReason, IrTerminalError, IrUsage,
     },
+    tools::arguments::object_arguments,
     translate::ResponseTranslator,
 };
 
@@ -173,7 +173,7 @@ pub(crate) fn decode_response(
     let mut has_usable_output = false;
 
     if let Some(content) = candidate.and_then(|candidate| candidate.content) {
-        let mut next_call_index = 0u64;
+        let mut call_ids = reply.return_context.reply_call_ids();
         let mut next_text_ordinal = 0usize;
         for (part_index, part) in content.parts.into_iter().enumerate() {
             gemini::validate_translated_part(&part, part_index, target)?;
@@ -192,13 +192,7 @@ pub(crate) fn decode_response(
             if let Some(call) = function_call {
                 has_tool_call = true;
                 has_usable_output = true;
-                let call_id = if call.id.is_empty() {
-                    let index = next_call_index;
-                    next_call_index += 1;
-                    format!("call_{index}")
-                } else {
-                    call.id
-                };
+                let call_id = call_ids.assign(call.id)?;
                 let name = if call.name.is_empty() {
                     "tool".to_owned()
                 } else {
@@ -311,17 +305,11 @@ pub(crate) fn decode_response(
             id: Some("ws_gemini_0".to_owned()),
             query: search.query,
             hits: search.hits,
+            failed: false,
             rendered_text: None,
         });
         if let Some(usage) = usage.as_mut() {
-            if usage.web_search_requests.is_none() {
-                usage.web_search_requests = Some(1);
-            }
-        } else {
-            usage = Some(IrUsage {
-                web_search_requests: Some(1),
-                ..IrUsage::default()
-            });
+            usage.web_search_requests.get_or_insert(1);
         }
     }
 
@@ -419,10 +407,7 @@ pub(crate) fn encode_response(
     }
 
     let mut parts: Vec<Part> = Vec::new();
-    let mut grounding_queries: Vec<String> = Vec::new();
-    let mut grounding_chunks: Vec<Value> = Vec::new();
-    let mut grounding_supports: Vec<Value> = Vec::new();
-    let mut url_to_chunk: HashMap<(String, String), usize> = HashMap::new();
+    let mut grounding = GroundingMetadata::default();
 
     for item in ir.outputs {
         match item {
@@ -453,14 +438,7 @@ pub(crate) fn encode_response(
                         } => {
                             let part_idx = parts.len();
                             for ann in &annotations {
-                                collect_grounding_annotation(
-                                    &ann.raw,
-                                    &text,
-                                    Some(part_idx),
-                                    &mut url_to_chunk,
-                                    &mut grounding_chunks,
-                                    &mut grounding_supports,
-                                );
+                                grounding.add_citation(&ann.raw, &text, Some(part_idx));
                             }
                             parts.push(Part {
                                 text: Some(text),
@@ -479,16 +457,9 @@ pub(crate) fn encode_response(
                 }
             }
             IrOutputItem::ToolCall(call) => {
-                let args = serde_json::from_str::<Value>(&call.arguments)
-                    .ok()
-                    .filter(Value::is_object)
-                    .unwrap_or_else(|| {
-                        if call.arguments.trim().is_empty() {
-                            json!({})
-                        } else {
-                            json!({ "input": call.arguments })
-                        }
-                    });
+                let Some(args) = object_arguments(&call)? else {
+                    continue;
+                };
                 let thought_signature = match call.thought_signature {
                     Some(IrCallSignature::Gemini(sig)) if !sig.is_empty() => Some(sig),
                     _ => None,
@@ -511,27 +482,7 @@ pub(crate) fn encode_response(
                 ..
             } => {
                 if query.is_some() || !hits.is_empty() {
-                    if let Some(query) = query {
-                        for segment in query.split("; ") {
-                            let trimmed = segment.trim();
-                            if !trimmed.is_empty()
-                                && !grounding_queries.iter().any(|q| q == trimmed)
-                            {
-                                grounding_queries.push(trimmed.to_owned());
-                            }
-                        }
-                    }
-                    for hit in hits {
-                        url_to_chunk
-                            .entry((hit.url.clone(), hit.title.clone()))
-                            .or_insert_with(|| {
-                                let idx = grounding_chunks.len();
-                                grounding_chunks.push(json!({
-                                    "web": { "uri": hit.url, "title": hit.title }
-                                }));
-                                idx
-                            });
-                    }
+                    grounding.add_search(query.as_deref(), &hits);
                 } else if let Some(text) = rendered_text
                     && !text.is_empty()
                 {
@@ -546,16 +497,8 @@ pub(crate) fn encode_response(
 
     let finish_reason = ir_stop_reason_to_gemini(ir.stop_reason);
     let mut candidate_extra = Map::new();
-    if !grounding_chunks.is_empty() || !grounding_queries.is_empty() {
-        let mut metadata = Map::new();
-        if !grounding_queries.is_empty() {
-            metadata.insert("webSearchQueries".to_owned(), json!(grounding_queries));
-        }
-        metadata.insert("groundingChunks".to_owned(), json!(grounding_chunks));
-        if !grounding_supports.is_empty() {
-            metadata.insert("groundingSupports".to_owned(), json!(grounding_supports));
-        }
-        candidate_extra.insert("groundingMetadata".to_owned(), Value::Object(metadata));
+    if let Some(metadata) = grounding.into_value() {
+        candidate_extra.insert("groundingMetadata".to_owned(), metadata);
     }
 
     let candidate = gemini::Candidate {
