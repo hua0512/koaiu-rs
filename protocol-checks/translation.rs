@@ -798,6 +798,33 @@ fn a_contradictory_last_event_is_never_a_success() {
     }
 }
 
+/// Neither the first event nor the last one fails because of an error detail.
+#[test]
+fn an_error_detail_in_a_completed_stream_is_not_a_failure() {
+    let detail = json!({"code":"ignored_detail"});
+    let mut begun = opening(RESPONSES);
+    let mut last = completion(RESPONSES).remove(0);
+    for event in [&mut begun[0], &mut last] {
+        event["response"].as_object_mut().unwrap().remove("status");
+        event["response"]["error"] = detail.clone();
+    }
+    let text = frames(&[begun, vec![last]]);
+    let image = frames(&[vec![json!({"type":"response.completed","response":{
+        "error":detail,"output":[{"type":"image_generation_call","result":"AA=="}]}})]]);
+    for (client, wire) in TEXT
+        .iter()
+        .map(|client| (*client, &text))
+        .chain([(RESPONSES, &image)])
+    {
+        let (_, end) = run(pair(client, RESPONSES), wire, usize::MAX);
+        assert!(end.error.is_none(), "{client:?}: {:?}", end.error);
+        assert!(end.outcome.succeeded(), "{client:?}: {:?}", end.outcome);
+        let mut whole = collector(client);
+        let _ = whole.push(Bytes::copy_from_slice(wire));
+        assert!(whole.finish().is_ok(), "{client:?}");
+    }
+}
+
 /// A cancellation needs no response object, whichever way it is spelled.
 #[test]
 fn a_bare_cancellation_is_a_failure() {

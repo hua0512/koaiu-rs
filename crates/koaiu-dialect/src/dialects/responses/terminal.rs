@@ -26,7 +26,8 @@ impl ResponsesTerminalKind {
     /// the type must be one that ends a reply, so neither can turn a reply
     /// that is still running into a finished one. Some services leave out the
     /// status. Then the type decides, unless the details have a reason why
-    /// the reply is incomplete.
+    /// the reply is incomplete. An error object in the response is only a
+    /// detail if the type or the status already says how the reply stands.
     #[must_use]
     pub(crate) fn read(name: Option<&str>, value: &Value) -> Option<Self> {
         let response = value.get("response").unwrap_or(value);
@@ -46,12 +47,17 @@ impl ResponsesTerminalKind {
             }
         }
         let has_error = |value: &Value| value.get("error").is_some_and(|error| !error.is_null());
+        // Without a status, the event says as much as one. Only the old
+        // `response.done` does not say how the reply ended.
+        let event = kind.or(name);
+        let state = status.or_else(|| event?.strip_prefix("response."));
         let is_known = matches!(
-            status,
+            state,
             Some("completed" | "incomplete" | "in_progress" | "queued")
         );
+        let is_vague = status.is_some() || matches!(event, None | Some("response.done"));
         if [kind, name].contains(&Some("error"))
-            || !is_known && (has_error(value) || has_error(response))
+            || !is_known && (has_error(value) || is_vague && has_error(response))
         {
             return Some(Self::Error);
         }
@@ -63,7 +69,7 @@ impl ResponsesTerminalKind {
         let has_reason = reason
             .and_then(Value::as_str)
             .is_some_and(|reason| !reason.trim().is_empty());
-        match (kind.or(name), status) {
+        match (event, status) {
             (Some("response.completed" | "response.done"), None) if has_reason => {
                 Some(Self::Incomplete)
             }

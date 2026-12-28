@@ -411,3 +411,55 @@ fn a_responses_type_and_status_end_a_reply_only_together() {
         assert_eq!(Terminal::read(RESPONSES, &event), None);
     }
 }
+
+/// Some services leave an error detail in a reply that they completed.
+#[test]
+fn an_error_detail_does_not_override_an_explicit_event() {
+    let example = json!({"type":"response.completed","response":{
+        "error":{"code":"ignored_detail"},
+        "output":[{"type":"image_generation_call","result":"AA=="}]}});
+    assert_eq!(
+        Terminal::read(RESPONSES, &example),
+        Some(Terminal::Completed)
+    );
+
+    // C completed, I incomplete, F failed, X cancelled, - has not ended.
+    for (kind, status, expected) in [
+        ("response.completed", None, 'C'),
+        ("response.completed", Some("completed"), 'C'),
+        ("response.incomplete", None, 'I'),
+        ("response.created", None, '-'),
+        ("response.in_progress", None, '-'),
+        ("response.queued", None, '-'),
+        ("response.completed", Some("queued"), '-'),
+        ("response.completed", Some("in_progress"), '-'),
+        // Here nothing else says how the reply ended.
+        ("response.done", None, 'F'),
+        ("response.completed", Some("paused"), 'F'),
+        ("response.failed", None, 'F'),
+        ("response.completed", Some("failed"), 'F'),
+        ("response.cancelled", None, 'X'),
+        ("response.canceled", None, 'X'),
+        ("response.completed", Some("cancelled"), 'X'),
+        ("response.completed", Some("canceled"), 'X'),
+    ] {
+        let mut event = example.clone();
+        event["type"] = json!(kind);
+        event["response"]["status"] = json!(status);
+        let end = match Terminal::read(RESPONSES, &event) {
+            None => '-',
+            Some(Terminal::Completed) => 'C',
+            Some(Terminal::Incomplete { .. }) => 'I',
+            Some(Terminal::Failed(failure)) if failure.kind == FailureKind::Cancelled => 'X',
+            Some(Terminal::Failed(_)) => 'F',
+            Some(_) => '?',
+        };
+        assert_eq!(end, expected, "{kind} {status:?}");
+    }
+    // An error next to the response is more than a detail in it.
+    let event = json!({"type":"response.created","error":{"code":"server_error"},"response":{}});
+    assert!(matches!(
+        Terminal::read(RESPONSES, &event),
+        Some(Terminal::Failed(_))
+    ));
+}
