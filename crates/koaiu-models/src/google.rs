@@ -573,6 +573,15 @@ const GEMINI_CATALOG: &[GeminiModelEntry] = &[
         }),
 ];
 
+/// Older image models of which this module states only the kind. They have no
+/// catalog entry, because an entry also answers for identity, regions and
+/// image operations. `PROVENANCE.md` has the evidence.
+const OTHER_NATIVE_IMAGE_IDS: &[&str] = &[
+    "gemini-2.5-flash-image",
+    "gemini-3-pro-image-preview",
+    "gemini-3.1-flash-image-preview",
+];
+
 fn find_entry(model: &str) -> Option<&'static GeminiModelEntry> {
     GEMINI_CATALOG.iter().find(|entry| entry.id == model)
 }
@@ -647,9 +656,22 @@ pub const fn thinking_budget_effort(budget: i64) -> Option<&'static str> {
     }
 }
 
+/// Whether the catalog supports image operations with `model`.
+pub(crate) fn supports_image_actions(model: &str) -> bool {
+    find_entry(model).is_some_and(|entry| entry.native_image)
+}
+
+/// Whether `model` is the exact, bare ID of a Gemini model with native image
+/// output. This includes the older `gemini-2.5-flash-image`,
+/// `gemini-3-pro-image-preview` and `gemini-3.1-flash-image-preview`.
+///
+/// It says nothing about availability, prices, regions or text replies, nor
+/// whether two IDs name the same model. For the names that this crate supports
+/// in image operations, use
+/// [`normalize_supported_image_model`](crate::normalize_supported_image_model).
 #[must_use]
 pub fn is_native_image_model(model: &str) -> bool {
-    find_entry(model).is_some_and(|entry| entry.native_image)
+    supports_image_actions(model) || OTHER_NATIVE_IMAGE_IDS.contains(&model)
 }
 
 /// Text and multimodal model identifiers in catalog order. Excludes
@@ -722,11 +744,7 @@ fn strip_three_digit_revision(model: &str) -> &str {
 /// publisher revision (`gemini-2.5-flash-lite-001`).
 #[must_use]
 pub fn canonical_model(model: &str) -> Option<&'static str> {
-    let trimmed = model.trim();
-    let bare = trimmed
-        .rsplit_once("/models/")
-        .map(|(_, tail)| tail)
-        .unwrap_or_else(|| strip_models_prefix(trimmed));
+    let bare = bare_gemini_model_id(model);
     find_entry(bare)
         .or_else(|| find_entry(strip_three_digit_revision(bare)))
         .map(|entry| entry.id)
@@ -734,11 +752,7 @@ pub fn canonical_model(model: &str) -> Option<&'static str> {
 
 #[must_use]
 pub fn vertex_region_scope(model: &str) -> VertexRegionScope {
-    let trimmed = model.trim();
-    let bare = trimmed
-        .rsplit_once("/models/")
-        .map(|(_, tail)| tail)
-        .unwrap_or_else(|| strip_models_prefix(trimmed));
+    let bare = bare_gemini_model_id(model);
     if let Some(entry) = find_entry(bare).or_else(|| find_entry(strip_three_digit_revision(bare))) {
         return entry.vertex_region;
     }

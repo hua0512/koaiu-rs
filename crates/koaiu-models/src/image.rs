@@ -24,7 +24,7 @@ pub fn normalize_supported_image_model(model: &str, action: ImageAction) -> Opti
     let model = model.trim();
     let lower = crate::ingress::lowercase(model);
     if crate::openai::image_profile(&lower).is_some()
-        || crate::google::is_native_image_model(&lower)
+        || crate::google::supports_image_actions(&lower)
     {
         return Some(lower);
     }

@@ -63,3 +63,9 @@ What the pages leave open stays unknown:
 - Alibaba's table of levels has `none` for `qwen3.8-2.4t-a95b`, but [another page](https://www.alibabacloud.com/help/en/model-studio/deep-thinking) says that it always thinks.
 - Alibaba's levels are for Chat Completions and not for its other endpoints.
 - [Kimi Code](https://www.kimi.com/en/help/kimi-code/models) has other names, windows and levels. The crate has no rules for it.
+
+## Older Gemini image IDs
+
+`google::is_native_image_model` also recognizes `gemini-2.5-flash-image`, `gemini-3-pro-image-preview` and `gemini-3.1-flash-image-preview`. Google's release notes announce the general availability of Gemini 2.5 Flash Image on [2025-10-02](https://ai.google.dev/gemini-api/docs/changelog#10-02-2025) and name both preview IDs in the deprecation notice of [2026-05-28](https://ai.google.dev/gemini-api/docs/changelog#05-28-2026). The snapshot lists all three names, but it does not record what a model can output, so it does not confirm the kind.
+
+The crate derives nothing else from the kind. Image operations do not accept these IDs, and they have no canonical name, region or limit in the rules for Gemini. The snapshot is also a reason not to treat a preview as its successor: it says that `gemini-3-pro-image-preview` does not reason and that `gemini-3-pro-image` does, with two levels.

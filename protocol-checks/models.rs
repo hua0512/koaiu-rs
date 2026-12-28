@@ -4,8 +4,10 @@ use koaiu_dialect::{
     Dialect, DialectPair, ModelFacts, RequestOptions, RequestTranslation, diagnostics::Omission,
 };
 use koaiu_models::{
-    Capabilities, EffortFit, EffortLevels, Fact, FactSource, ModelQuery, ResolvedModel, anthropic,
-    canonical_model, kimi, minimax, openai, qwen, xai, zhipu,
+    Capabilities, EffortFit, EffortLevels, Fact, FactSource, ImageAction, ModelQuery,
+    ResolvedModel, anthropic, canonical_model,
+    google::{self, VertexRegionScope},
+    is_image_only_model, kimi, minimax, normalize_supported_image_model, openai, qwen, xai, zhipu,
 };
 use serde_json::{Value, json};
 
@@ -473,6 +475,79 @@ fn exact_names_prefixes_and_aliases_keep_their_meaning() {
         Some("claude-opus-4-1")
     );
     assert!(anthropic::profile("claude-opus-4-1").is_none());
+}
+
+/// Two questions about the same names: what a model is, and which names image
+/// operations accept.
+#[test]
+fn a_known_image_model_is_not_a_supported_one() {
+    fn actions(id: &str) -> [Option<String>; 2] {
+        [ImageAction::Generate, ImageAction::Edit]
+            .map(|action| normalize_supported_image_model(id, action).map(String::from))
+    }
+    fn identity(id: &str) -> (Option<&'static str>, VertexRegionScope) {
+        (google::canonical_model(id), google::vertex_region_scope(id))
+    }
+
+    for (id, scope) in [
+        ("gemini-3-pro-image", VertexRegionScope::Default),
+        ("gemini-3.1-flash-image", VertexRegionScope::MultiRegion),
+    ] {
+        assert!(google::is_native_image_model(id), "{id}");
+        assert_eq!(actions(id), [Some(id.to_owned()), Some(id.to_owned())]);
+        for name in [id, &format!("models/{id}"), &format!(" {id}-001 ")] {
+            assert_eq!(identity(name), (Some(id), scope), "{name}");
+        }
+    }
+
+    for id in [
+        "gemini-2.5-flash-image",
+        "gemini-3-pro-image-preview",
+        "gemini-3.1-flash-image-preview",
+    ] {
+        assert!(google::is_native_image_model(id), "{id}");
+        assert_eq!(actions(id), [None, None], "{id}");
+        assert_eq!(actions(&id.to_uppercase()), [None, None], "{id}");
+        assert!(!is_image_only_model(id), "{id}");
+
+        // Nothing follows from the kind of model.
+        assert_eq!(identity(id), (None, VertexRegionScope::Default), "{id}");
+        assert_eq!(google::thinking_mode(id), None, "{id}");
+        assert_eq!(google::model_token_limits(id), None, "{id}");
+        assert!(!google::text_models().any(|text| text == id), "{id}");
+        let model = resolve("google", id);
+        assert!(
+            sources(&model)
+                .iter()
+                .all(|(source, _)| *source != FactSource::Vendor)
+        );
+
+        // Only the bare ID counts, as for the two above.
+        for name in [
+            format!("models/{id}"),
+            format!("google/{id}"),
+            format!("{id}-001"),
+            format!("{id}x"),
+            format!(" {id}"),
+            id.to_uppercase(),
+        ] {
+            assert!(!google::is_native_image_model(&name), "{name}");
+        }
+    }
+
+    for id in [
+        "",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-image-preview",
+        "gemini-2.5-flash-preview-tts",
+        "gemini-3-pro",
+        "gemini-3-pro-preview",
+        "gemini-3.1-flash",
+        "gemini-3.1-flash-lite-image",
+        "gpt-image-2.6-flare",
+    ] {
+        assert!(!google::is_native_image_model(id), "{id}");
+    }
 }
 
 /// Thinking and sampling, as each client format spells them.
