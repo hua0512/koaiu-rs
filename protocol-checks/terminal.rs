@@ -54,6 +54,13 @@ fn a_named_cause_wins_over_a_shared_status() {
         FailureKind::from_code(" TOOL_RATE_LIMIT_EXCEEDED "),
         Some(Kind::ToolRateLimit)
     );
+    for code in [
+        "RECITATION",
+        "IMAGE_SAFETY",
+        "response_incomplete:BLOCKLIST",
+    ] {
+        assert_eq!(FailureKind::from_code(code), Some(Kind::ContentPolicy));
+    }
     assert_eq!(FailureKind::from_code("unheard_of"), None);
     assert_eq!(FailureKind::from_code(""), None);
 }

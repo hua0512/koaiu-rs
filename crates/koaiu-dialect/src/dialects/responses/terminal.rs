@@ -509,28 +509,26 @@ pub(crate) fn is_openai_capacity_shed_message(message: &str) -> bool {
 pub(crate) fn is_safety_trigger_code(code: &str) -> bool {
     let code = code.trim();
     let code = code.strip_prefix("response_incomplete:").unwrap_or(code);
-    matches!(
-        code,
-        "cyber_policy"
-            | "content_policy"
-            | "content_policy_violation"
-            | "content_filter"
-            | "new_sensitive"
-            | "misalignment_policy_violation"
-            | "bio_policy"
-            | "daybreak_red_strong_session_required"
-            | "safety"
-            | "SAFETY"
-            | "RECITATION"
-            | "BLOCKLIST"
-            | "PROHIBITED_CONTENT"
-            | "SPII"
-            | "IMAGE_SAFETY"
-            | "IMAGE_PROHIBITED_CONTENT"
-            | "IMAGE_RECITATION"
-    ) || code.eq_ignore_ascii_case("misalignment_policy_violation")
-        || code.eq_ignore_ascii_case("bio_policy")
-        || code.eq_ignore_ascii_case("daybreak_red_strong_session_required")
+    [
+        "cyber_policy",
+        "content_policy",
+        "content_policy_violation",
+        "content_filter",
+        "new_sensitive",
+        "misalignment_policy_violation",
+        "bio_policy",
+        "daybreak_red_strong_session_required",
+        "safety",
+        "recitation",
+        "blocklist",
+        "prohibited_content",
+        "spii",
+        "image_safety",
+        "image_prohibited_content",
+        "image_recitation",
+    ]
+    .iter()
+    .any(|known| code.eq_ignore_ascii_case(known))
 }
 
 fn terminal_code_and_message(value: &Value) -> (String, String) {
