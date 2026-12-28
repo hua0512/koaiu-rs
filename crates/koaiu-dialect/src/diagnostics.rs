@@ -1,0 +1,91 @@
+//! Bounded, payload-free evidence about cross-protocol conversion failures.
+
+use serde::{Deserialize, Serialize};
+
+use crate::Dialect;
+
+const MAX_DIAGNOSTIC_PATH_BYTES: usize = 256;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ConversionCode {
+    UnsupportedToolSelection,
+    UnsupportedTool,
+    UnsupportedContent,
+    UnsupportedControl,
+    UnresolvedHistory,
+    InvalidRequest,
+    UnsupportedProtocol,
+    StreamTerminalMissing,
+}
+
+impl ConversionCode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UnsupportedToolSelection => "unsupported_tool_selection",
+            Self::UnsupportedTool => "unsupported_tool",
+            Self::UnsupportedContent => "unsupported_content",
+            Self::UnsupportedControl => "unsupported_control",
+            Self::UnresolvedHistory => "unresolved_history",
+            Self::InvalidRequest => "invalid_request",
+            Self::UnsupportedProtocol => "unsupported_protocol",
+            Self::StreamTerminalMissing => "stream_terminal_missing",
+        }
+    }
+}
+
+impl std::fmt::Display for ConversionCode {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Paths identify protocol fields and array indices, never request values.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, thiserror::Error)]
+#[error("{code} at {path}: cannot preserve the field converting {from:?} to {to:?}")]
+#[non_exhaustive]
+pub struct ConversionDiagnostic {
+    pub code: ConversionCode,
+    #[serde(deserialize_with = "read_path")]
+    pub path: String,
+    pub from: Dialect,
+    pub to: Dialect,
+}
+
+impl ConversionDiagnostic {
+    /// Build a diagnostic using only protocol field names and array indices.
+    /// The caller must omit user-controlled keys and values. The stored path
+    /// is limited to 256 UTF-8 bytes.
+    #[must_use]
+    pub fn rejected(
+        from: Dialect,
+        to: Dialect,
+        path: impl Into<String>,
+        code: ConversionCode,
+    ) -> Self {
+        Self {
+            code,
+            path: bounded_path(path.into()),
+            from,
+            to,
+        }
+    }
+}
+
+fn read_path<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    String::deserialize(input).map(bounded_path)
+}
+
+fn bounded_path(mut path: String) -> String {
+    let mut end = path.len().min(MAX_DIAGNOSTIC_PATH_BYTES);
+    while !path.is_char_boundary(end) {
+        end -= 1;
+    }
+    path.truncate(end);
+    if path.capacity() > MAX_DIAGNOSTIC_PATH_BYTES {
+        path.shrink_to_fit();
+    }
+    path
+}

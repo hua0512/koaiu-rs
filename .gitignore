@@ -1,0 +1,5 @@
+/.claude/
+/target/
+**/__pycache__/
+*.py[cod]
+/sample-output/
