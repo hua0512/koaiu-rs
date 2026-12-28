@@ -10,7 +10,7 @@ repository.workspace = true
 keywords = ["llm", "openai", "anthropic", "gemini", "sse"]
 categories = ["encoding", "parser-implementations"]
 publish.workspace = true
-include = ["src/**", "examples/**", "README.md", "MIGRATION.md", "LICENSE"]
+include = ["src/**", "examples/**", "README.md", "LICENSE"]
 
 [features]
 default = []

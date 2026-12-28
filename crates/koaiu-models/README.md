@@ -48,7 +48,3 @@ Use `canonicalize_ingress_model` to remove context markers and `canonical_model`
 The vendor modules hold profiles and questions about one vendor, such as regions, dates and image contracts. Family predicates like `zhipu::is_glm53_flash` match a prefix. Profiles and `canonical_` functions match published names. Their documentation says which spellings count.
 
 See [PROVENANCE.md](PROVENANCE.md) for snapshot coverage and limitations, [LICENSE](LICENSE) for the code and [LICENSE.models.dev](LICENSE.models.dev) for the catalog.
-
-## Versions and upgrades
-
-Version 0.2.0 uses Edition 2024 and targets current stable Rust. See [MIGRATION.md](MIGRATION.md) for the changes from 0.1. The catalog is part of the compiled package. Review capability changes separately from Rust API changes, including in patch updates. Compare provider overrides, aliases, default models and native reasoning limits for the models you use. Consult the snapshot dates and output digests before replacing your catalog.

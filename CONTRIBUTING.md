@@ -67,27 +67,13 @@ For a real update you need a models.dev API file as UTF-8 JSON, its SHA-256 from
 
 Add `--previous crates/koaiu-models/data/models_dev_capabilities.json` and read `changes.json`. It lists what was added, removed and changed, for all providers and for each one. Keep the input file. Before you replace the catalog, review the license, the provenance and each capability change, then run all checks.
 
-## Versions
+## Before a release
 
-Each package has its own version. While it is below 1.0, an incompatible change needs a new minor version. These changes count as incompatible:
+Consumers [depend on these packages through Git](README.md#add-it-to-your-project). The workspace disables registry publishing with `publish = false`.
 
-- a public name, type or error that is removed or changed, or a new variant of an enum without `#[non_exhaustive]`
-- another default, another result for the same input or a lower limit
-- something that a conversion now loses or refuses
-- another name in serialized values
-- a higher minimum Rust version
-
-A new catalog can change what an application does without any change in the API. List the changed models, aliases and reasoning levels with the version that contains it.
-
-Each incompatible change goes into the `MIGRATION.md` of its package, with the call before and after. There are no deprecated forwarders.
-
-### Before a release
-
-No package is on crates.io, and `publish = false` in the workspace manifest keeps it that way. A release is a decision of the maintainer, and nothing here automates it. These points make a state ready for one:
-
-1. The version of each changed package follows the rules above, and so do the requirements on it in the other manifests.
-2. The migration guides cover all incompatible changes. The versions named in the README files are right.
-3. `sh check.sh` passes on a clean checkout, and the workflow has passed on the same commit.
-4. If the catalog changed, `PROVENANCE.md` has its source, digests and date.
+1. Check each package version and its dependency requirements in the manifests.
+2. Keep the README examples and API documentation in sync with the implementation.
+3. Run `sh check.sh` on a clean checkout and confirm that CI passes on the same commit.
+4. For catalog updates, record the source, digests and date in [PROVENANCE.md](crates/koaiu-models/PROVENANCE.md). List changes to model capabilities, aliases and reasoning limits.
 
 A registry needs `koaiu-protocol` and `koaiu-models` before `koaiu-dialect`, which depends on both. Until it has them, `cargo package -p koaiu-dialect` works only with the patches in `check.sh`.

@@ -24,11 +24,9 @@
 //! recognize known aliases. The vendor modules hold profiles with facts that
 //! only make sense for one vendor. Availability and costs can vary by service.
 
-/// Compile the README and migration examples with the documentation tests.
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
-#[doc = include_str!("../MIGRATION.md")]
-struct Guides;
+struct Readme;
 
 pub mod anthropic;
 pub mod bytedance;

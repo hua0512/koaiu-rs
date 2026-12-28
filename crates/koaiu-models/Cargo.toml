@@ -10,7 +10,7 @@ repository.workspace = true
 keywords = ["llm", "models", "catalog", "offline"]
 categories = ["data-structures"]
 publish.workspace = true
-include = ["src/**", "examples/**", "README.md", "MIGRATION.md", "LICENSE", "data/models_dev_capabilities.json", "PROVENANCE.md", "LICENSE.models.dev"]
+include = ["src/**", "examples/**", "README.md", "LICENSE", "data/models_dev_capabilities.json", "PROVENANCE.md", "LICENSE.models.dev"]
 
 [dependencies]
 jiff = { version = "1.0.1", default-features = false, features = ["std"] }

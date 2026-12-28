@@ -12,11 +12,9 @@
 //! assert_eq!(ReasoningEffort::from_request_str("unknown"), None);
 //! ```
 
-/// Compile the README and migration examples with the documentation tests.
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
-#[doc = include_str!("../MIGRATION.md")]
-struct Guides;
+struct Readme;
 
 use std::{fmt, str::FromStr};
 

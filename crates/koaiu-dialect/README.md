@@ -109,7 +109,7 @@ let options = RequestOptions::default()
 
 `terminal::Terminal::read(upstream, &value)` reads one native event or whole reply that you already parsed. It returns the end as completed, incomplete with its reason, or failed, and `None` if the reply has not ended. Neither type says whether to retry.
 
-See the [round trip and typed failure](examples/round_trip.rs), [host with a failing upstream](examples/host.rs), [bridge between SSE and JSON](examples/bridge.rs), [two accounts with their own history](examples/attempts.rs) and [asynchronous stream](examples/stream.rs) examples. A [whole small gateway](https://github.com/hua0512/koaiu-rs/blob/main/standalone/src/main.rs) uses them together. The [migration guide](MIGRATION.md) covers the changes from 0.2 and from 0.1.
+See the [round trip and typed failure](examples/round_trip.rs), [host with a failing upstream](examples/host.rs), [bridge between SSE and JSON](examples/bridge.rs), [two accounts with their own history](examples/attempts.rs) and [asynchronous stream](examples/stream.rs) examples. A [whole small gateway](https://github.com/hua0512/koaiu-rs/blob/main/standalone/src/main.rs) uses them together.
 
 ## Text conversion
 
@@ -205,7 +205,3 @@ Avoid automatic replay once output has been delivered. Keep bodies, tool argumen
 ## Licensing
 
 See [LICENSE](LICENSE) for the MIT terms.
-
-## Versions and upgrades
-
-This is version 0.3.0. Before 1.0 a new minor version can change the API. The [migration guide](MIGRATION.md) lists the changes with the calls before and after. Match errors and kinds with a wildcard, because new ones can be added. Before you upgrade, replay some of your requests and replies with your own JSON features and chunk sizes, and look at omissions, limits and the end of streams.

@@ -127,7 +127,6 @@ assert_eq!(model.effort("minimal"), EffortFit::Unsupported);
 | Answer with JSON when the upstream streams, or the other way round | [bridge.rs](crates/koaiu-dialect/examples/bridge.rs) |
 | Check signatures in the history before you try another account | [attempts.rs](crates/koaiu-dialect/examples/attempts.rs) |
 | Use asynchronous streams | [stream.rs](crates/koaiu-dialect/examples/stream.rs) |
-| Upgrade | Migration guides for [dialect](crates/koaiu-dialect/MIGRATION.md), [models](crates/koaiu-models/MIGRATION.md) and [protocol](crates/koaiu-protocol/MIGRATION.md) |
 | Change these libraries | [CONTRIBUTING.md](CONTRIBUTING.md) |
 
 To run the gateway, clone the repository and use `cargo run` in the `standalone` directory.
@@ -139,7 +138,6 @@ To run the gateway, clone the repository and use `cargo run` in the `standalone`
 - One SSE event can have up to 8 MiB. The length, duration and total memory of a stream are not limited. Set those limits where you read the source.
 - Signatures and encrypted reasoning from a client are untrusted. Your application decides which ones it issued.
 - The model catalog is a snapshot of models.dev from December 2026. It can be wrong or out of date. [Provenance](crates/koaiu-models/PROVENANCE.md) says what is known about it.
-- Versions before 1.0 can change the API. See the [version policy](CONTRIBUTING.md#versions).
 
 ## License
 
