@@ -1,6 +1,6 @@
 //! xAI Grok model catalog, aliases, modalities, and wire contracts.
 
-use crate::{EffortFit, image::ImageAction};
+use crate::{Capabilities, EffortFit, EffortLevels, image::ImageAction};
 
 /// Fast-tier Grok identifiers including provider-qualified spellings.
 pub const FAST_REFERENCE_MODELS: [&str; 4] = [
@@ -302,6 +302,21 @@ pub fn is_verified_edit_image_model(model: &str) -> bool {
 #[must_use]
 pub fn is_video_model(model: &str) -> bool {
     find_entry(model).is_some_and(|entry| entry.profile.modality == GrokModality::Video)
+}
+
+pub(crate) fn facts(model: &str) -> Option<Capabilities> {
+    let profile = profile(model)?;
+    let levels: &[&str] = if profile.rejects_reasoning || profile.modality != GrokModality::Text {
+        &[]
+    } else if profile.supports_xhigh_reasoning_effort {
+        &["low", "medium", "high", "xhigh"]
+    } else {
+        &["low", "medium", "high"]
+    };
+    Some(Capabilities {
+        reasoning_efforts: Some(EffortLevels::known(levels)),
+        ..Capabilities::default()
+    })
 }
 
 /// Grok rejects `minimal` and `max`. Whether a model takes `xhigh` is only

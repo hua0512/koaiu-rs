@@ -36,8 +36,7 @@ fn serve(
         id: MODEL,
     }
     .resolve();
-    let facts =
-        ModelFacts::default().reasoning(model.catalog().and_then(|facts| facts.reasoning()));
+    let facts = ModelFacts::default().reasoning(model.reasoning().map(|fact| fact.value));
     let options = RequestOptions::default()
         .with_model(MODEL)
         .with_model_facts(facts);
@@ -285,11 +284,11 @@ fn model_queries() {
         .resolve()
     };
     let known = resolve("gpt-6-sol");
-    assert_eq!(known.catalog().and_then(|facts| facts.tools()), Some(true));
+    assert_eq!(known.tools().map(|fact| fact.value), Some(true));
     assert_eq!(known.effort("minimal"), EffortFit::Unsupported);
     // Unknown is not the same as unsupported.
     let unknown = resolve("my-own-model");
-    assert!(unknown.catalog().is_none());
+    assert_eq!(unknown.tools(), None);
     assert_eq!(unknown.effort("high"), EffortFit::Unknown);
 }
 

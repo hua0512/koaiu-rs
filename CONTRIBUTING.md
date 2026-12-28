@@ -20,14 +20,14 @@ sh check.sh
 | `docs` | The API documentation, without warnings |
 | `examples` | Runs each example |
 | `standalone` | Builds and runs [an application](standalone/src/main.rs) that is not part of the workspace |
-| `catalog` | The catalog generator, with invented data |
+| `catalog` | The catalog generator, with invented data, and that the embedded catalog is the documented one |
 | `packages` | Builds each package from only the files it would contain |
 
 [The workflow](.github/workflows/check.yml) runs the same script on Linux and Windows, and a type check with the declared Rust version. It can only read the repository.
 
 ## Tests
 
-The package `protocol-checks` tests the public API and nothing else. All data is invented.
+The package `protocol-checks` tests the public API and nothing else. All data is invented. The order of the sources of a model fact and the matching of names have unit tests in `koaiu-models`, because the embedded catalog does not contain every case.
 
 | File | Subject |
 | --- | --- |
@@ -39,7 +39,7 @@ The package `protocol-checks` tests the public API and nothing else. All data is
 | [replay.rs](protocol-checks/replay.rs), [signed_ids.rs](protocol-checks/signed_ids.rs) | What a host checks in the history |
 | [terminal.rs](protocol-checks/terminal.rs) | How failures and ends of replies are read |
 | [behavior.rs](protocol-checks/behavior.rs) | Interleaved tools, asynchronous streams, dialect names and token counts |
-| [models.rs](protocol-checks/models.rs) | Model lookups and the facts a host passes to a conversion |
+| [models.rs](protocol-checks/models.rs) | Model lookups, one model at several services, similar names, and the facts a host passes to a conversion |
 
 Where two formats differ on purpose, `expected` and `cut_off_arguments` in `matrix.rs` say so. Add a case there if you add a difference.
 
@@ -49,23 +49,36 @@ Where two formats differ on purpose, `expected` and `cut_off_arguments` in `matr
 cargo bench --frozen -p protocol-checks --bench conversion
 ```
 
-[It](protocol-checks/conversion.rs) measures catalog lookups, native requests of 1 KiB, 64 KiB and 1 MiB, and converted replies as JSON and as SSE in chunks of one byte, 64 bytes and all at once. The `prepare` rows convert one history for one and for three upstreams.
+[It](protocol-checks/conversion.rs) measures the questions of a host about one model, native requests of 1 KiB, 64 KiB and 1 MiB, and converted replies as JSON and as SSE in chunks of one byte, 64 bytes and all at once. The `prepare` rows convert one history for one and for three upstreams.
 
-Each case reports the median and range of seven rounds, in nanoseconds per operation. The first catalog lookup is measured once per process. Compare results only from the same quiet machine, compiler and lockfile. The averages say nothing about tail latency.
+Each case reports the median and range of seven rounds, in nanoseconds per operation. The first model lookup is measured once per process. Compare results only from the same quiet machine, compiler and lockfile. The averages say nothing about tail latency.
 
 ## Catalog
 
-[PROVENANCE.md](crates/koaiu-models/PROVENANCE.md) records where the embedded catalog comes from. The original input files are not available, so the current file cannot be reproduced. The generator can be tried with invented data:
+[PROVENANCE.md](crates/koaiu-models/PROVENANCE.md) records where the embedded catalog comes from and what its entries mean. The original input files are not available, so the current file cannot be reproduced. Try the generator with invented data:
 
 ```sh
-python3 -I catalog/generate.py catalog/example.json --source-version synthetic-v1 --input-sha256 258fde02a890f11a1a43dd90a593d2c83d515902462021d9d5e0fc914b173c33 --output-dir sample-output
+python3 -I catalog/generate.py catalog/example.json --source-version synthetic-v3 --input-sha256 3ea850965effa8422bb55e039e899aa5a32e085ebd4d785d9686247b87b1dee1 --output-dir sample-output
+python3 -I catalog/generate.py catalog/example.json --reproduce sample-output/source.json
 ```
 
-The result `models_dev_capabilities.json` has the SHA-256 `d644c74fb76183e1eae8bf5ba35b311182a3c1137cea8655b14910ef0764da9d`. The output directory must be new.
+The catalog has the SHA-256 `3fb4559aba90b47bc11f380e82462f900d037366e7c2c740a7983dd49eba0a6d`. The second command makes it again and compares. The output directory must be new.
 
-For a real update you need a models.dev API file as UTF-8 JSON, its SHA-256 from an independent source and its revision or release. The root maps provider IDs to objects with a `models` map, keyed by model ID. An entry can have `modalities.input`, `tool_call`, `structured_output`, `reasoning`, `reasoning_options` with effort values, `limit.context`, `limit.output` and `canonical_model_id`. Duplicate keys are rejected.
+For a real update you need a models.dev API file as UTF-8 JSON, its SHA-256 from an independent source and its revision or release. The root maps provider IDs to objects with a `models` map, keyed by model ID. An entry can have `modalities.input`, `tool_call`, `structured_output`, `reasoning`, `reasoning_options` with effort values, `limit.context`, `limit.input`, `limit.output` and `canonical_model_id`. Duplicate keys are rejected.
 
-Add `--previous crates/koaiu-models/data/models_dev_capabilities.json` and read `changes.json`. It lists what was added, removed and changed, for all providers and for each one. Keep the input file. Before you replace the catalog, review the license, the provenance and each capability change, then run all checks.
+1. Run the generator with `--previous crates/koaiu-models/data/models_dev_capabilities.json`. Without it, lost data is not noticed.
+2. If a provider is gone, or lost more than 5% of its models or of the values of one field, there is no new catalog, only `changes.json`. Look at the losses. Accept them with `--allow-loss PROVIDER`, or `--allow-loss "(common)"` for the entries that belong to no provider, or change the limit with `--max-loss`. Up to two lost values are always accepted.
+3. Read `changes.json`. `changes` lists every added, removed and changed capability of the common entries and of the providers that the previous catalog has. `new_providers` names the others. `coverage` counts what is stated before and after for each provider, and `ignored` counts what the catalog cannot hold, such as an unknown level. `missing_creators` names creators of models without a provider in the input. Correct `CREATORS` in the generator if one has another name now.
+4. Keep the input file and `source.json`. Review the license and update PROVENANCE.md. The tests compare it with the digest and the number of entries.
+5. Replace the catalog and run all checks.
+
+The common entry of a model has the statements of its creator. `canonical_model_id` tells who that is, or else the beginning of the name. A provider that also creates models counts like any reseller for the models of others.
+
+Every provider keeps what it states differently, so a new provider needs no change in the generator. The lookup finds it under its models.dev name. Other names for it go into `SERVICES` in [identity.rs](crates/koaiu-models/src/identity.rs), which also decides which prefixes only name a service.
+
+### Rules of a vendor
+
+A rule in a vendor module needs a page of that vendor. Put its address next to the rule, use only the model IDs that the page names, and leave open what it does not say. If the page is about one endpoint, `messages_effort` must not confirm it for another one. What another service documents is not a rule of the vendor.
 
 ## Before a release
 

@@ -94,8 +94,8 @@ use koaiu_models::ModelQuery;
 let behind = ModelQuery { provider: "openai", id: "gpt-6-sol" }.resolve();
 let facts = ModelFacts::default()
     .rules_of(behind.id())
-    .reasoning(behind.catalog().and_then(|facts| facts.reasoning()))
-    .max_output_tokens(behind.limits().output_tokens);
+    .reasoning(behind.reasoning().map(|fact| fact.value))
+    .max_output_tokens(behind.max_output_tokens().map(|fact| fact.value));
 let options = RequestOptions::default()
     .with_model("prod-chat")
     .with_model_facts(facts);

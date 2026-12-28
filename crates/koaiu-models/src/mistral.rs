@@ -1,6 +1,6 @@
 //! Mistral AI model catalog, published profiles, and reasoning-effort clamping.
 
-use crate::{EffortFit, NativeLimits, ingress::final_model_segment};
+use crate::{Capabilities, EffortFit, EffortLevels, ingress::final_model_segment};
 
 const TEXT_AND_IMAGE_MODALITIES: &[&str] = &["text", "image"];
 
@@ -247,12 +247,19 @@ fn effort_policy(model: &str) -> Option<MistralEffortPolicy> {
         })
 }
 
-pub(crate) fn limits(model: &str) -> Option<NativeLimits> {
-    let entry = profile(model)?;
-    Some(NativeLimits::new(
-        Some(entry.context_window),
-        Some(entry.max_output_tokens),
-    ))
+pub(crate) fn facts(model: &str) -> Option<Capabilities> {
+    let (entry, policy) = (profile(model), effort_policy(model));
+    if entry.is_none() && policy.is_none() {
+        return None;
+    }
+    Some(Capabilities {
+        reasoning_efforts: policy.map(|policy| EffortLevels::known(policy.effort_levels())),
+        ..Capabilities::limits(
+            entry.map(|entry| entry.context_window),
+            None,
+            entry.map(|entry| entry.max_output_tokens),
+        )
+    })
 }
 
 pub(crate) fn effort(model: &str, label: &str) -> Option<EffortFit> {

@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use crate::{
-    EffortFit, NativeLimits,
+    Capabilities, EffortFit, EffortLevels,
     ingress::{canonicalize_ingress_model, final_model_segment},
 };
 
@@ -82,7 +82,6 @@ pub struct ClaudeModelProfile {
 #[derive(Clone, Copy)]
 struct ClaudeModelEntry {
     id: &'static str,
-    dot_alias: Option<&'static str>,
     context_window: Option<u64>,
     vertex: ClaudeVertexAvailability,
     profile: Option<ClaudeModelProfile>,
@@ -92,7 +91,6 @@ impl ClaudeModelEntry {
     const fn new(id: &'static str) -> Self {
         Self {
             id,
-            dot_alias: None,
             context_window: None,
             vertex: ClaudeVertexAvailability::Regional {
                 count_tokens: false,
@@ -119,11 +117,9 @@ impl ClaudeModelEntry {
     const fn profiled(
         mut self,
         release: (u8, u8),
-        dot_alias: &'static str,
         display_name: &'static str,
         default_effort: &'static str,
     ) -> Self {
-        self.dot_alias = Some(dot_alias);
         self.context_window = Some(1_000_000);
         self.profile = Some(ClaudeModelProfile {
             canonical_model: self.id,
@@ -183,37 +179,37 @@ impl ClaudeModelEntry {
 const CLAUDE_CATALOG: &[ClaudeModelEntry] = &[
     // Profiled Claude 5.x & 4.7 models
     ClaudeModelEntry::new("claude-fable-5-2")
-        .profiled((5, 2), "claude-fable-5.2", "Claude Fable 5.2", "high")
+        .profiled((5, 2), "Claude Fable 5.2", "high")
         .enforces_fast_mode_and_output_cap()
         .vertex(ClaudeVertexAvailability::GlobalOrMultiRegionOnly),
     ClaudeModelEntry::new("claude-mythos-5-2")
-        .profiled((5, 2), "claude-mythos-5.2", "Claude Mythos 5.2", "high")
+        .profiled((5, 2), "Claude Mythos 5.2", "high")
         .enforces_fast_mode_and_output_cap()
         .vertex(ClaudeVertexAvailability::Unavailable),
     ClaudeModelEntry::new("claude-opus-5-6")
-        .profiled((5, 6), "claude-opus-5.6", "Claude Opus 5.6", "medium")
+        .profiled((5, 6), "Claude Opus 5.6", "medium")
         .enforces_fast_mode_and_output_cap()
         .vertex(ClaudeVertexAvailability::GlobalOrMultiRegionOnly),
     ClaudeModelEntry::new("claude-sonnet-5-6")
-        .profiled((5, 6), "claude-sonnet-5.6", "Claude Sonnet 5.6", "medium")
+        .profiled((5, 6), "Claude Sonnet 5.6", "medium")
         .enforces_fast_mode_and_output_cap()
         .vertex(ClaudeVertexAvailability::GlobalOrMultiRegionOnly),
     ClaudeModelEntry::new("claude-opus-5-5")
-        .profiled((5, 5), "claude-opus-5.5", "Claude Opus 5.5", "medium")
+        .profiled((5, 5), "Claude Opus 5.5", "medium")
         .vertex(ClaudeVertexAvailability::MultiRegion),
     ClaudeModelEntry::new("claude-sonnet-5-5")
-        .profiled((5, 5), "claude-sonnet-5.5", "Claude Sonnet 5.5", "high")
+        .profiled((5, 5), "Claude Sonnet 5.5", "high")
         .thinking_off(ClaudeThinkingOffMode::BetweenTools)
         .vertex(ClaudeVertexAvailability::MultiRegion),
     ClaudeModelEntry::new("claude-haiku-5-5")
-        .profiled((5, 5), "claude-haiku-5.5", "Claude Haiku 5.5", "medium")
+        .profiled((5, 5), "Claude Haiku 5.5", "medium")
         .thinking_off(ClaudeThinkingOffMode::Disabled {
             cap_effort_to_high: true,
         })
         .supports_forced_tool_choice()
         .vertex(ClaudeVertexAvailability::MultiRegion),
     ClaudeModelEntry::new("claude-opus-4-7")
-        .profiled((4, 7), "claude-opus-4.7", "Claude Opus 4.7", "high")
+        .profiled((4, 7), "Claude Opus 4.7", "high")
         .no_sampling_controls()
         .thinking_off(ClaudeThinkingOffMode::Disabled {
             cap_effort_to_high: false,
@@ -395,25 +391,29 @@ fn strip_claude_surface_prefixes(model: &str) -> Option<&str> {
 fn find_catalog_entry(model: &str) -> Option<&'static ClaudeModelEntry> {
     let unprefixed = strip_claude_surface_prefixes(model)?;
     let base = strip_claude_version_suffix(unprefixed);
-    let normalized_base = match base.to_ascii_lowercase().as_str() {
-        "claude-sonnet-3-7" => "claude-3-7-sonnet",
-        "claude-sonnet-3-5" => "claude-3-5-sonnet",
-        "claude-haiku-3-5" => "claude-3-5-haiku",
-        "claude-opus-3" => "claude-3-opus",
-        "claude-sonnet-3" => "claude-3-sonnet",
-        "claude-haiku-3" => "claude-3-haiku",
-        _ => base,
+    let id = FAMILY_FIRST_IDS
+        .iter()
+        .find(|(other, _)| other.eq_ignore_ascii_case(base))
+        .map_or(base, |(_, id)| id);
+    // `claude-opus-4.1` names `claude-opus-4-1`.
+    let same = |known: &str| {
+        known.len() == id.len()
+            && known.bytes().zip(id.bytes()).all(|(known, byte)| {
+                known.eq_ignore_ascii_case(&byte) || (known == b'-' && byte == b'.')
+            })
     };
-    CLAUDE_CATALOG.iter().find(|entry| {
-        entry.id.eq_ignore_ascii_case(normalized_base)
-            || entry
-                .dot_alias
-                .is_some_and(|alias| alias.eq_ignore_ascii_case(normalized_base))
-            || entry
-                .id
-                .eq_ignore_ascii_case(&normalized_base.replace('.', "-"))
-    })
+    CLAUDE_CATALOG.iter().find(|entry| same(entry.id))
 }
+
+/// Claude 3 models in the word order of later ones.
+const FAMILY_FIRST_IDS: &[(&str, &str)] = &[
+    ("claude-sonnet-3-7", "claude-3-7-sonnet"),
+    ("claude-sonnet-3-5", "claude-3-5-sonnet"),
+    ("claude-haiku-3-5", "claude-3-5-haiku"),
+    ("claude-opus-3", "claude-3-opus"),
+    ("claude-sonnet-3", "claude-3-sonnet"),
+    ("claude-haiku-3", "claude-3-haiku"),
+];
 
 fn find_profiled_entry(model: &str) -> Option<&'static ClaudeModelEntry> {
     find_catalog_entry(model).filter(|entry| entry.profile.is_some())
@@ -445,12 +445,17 @@ pub fn vertex_availability(model: &str) -> ClaudeVertexAvailability {
     )
 }
 
-pub(crate) fn limits(model: &str) -> Option<NativeLimits> {
+pub(crate) fn facts(model: &str) -> Option<Capabilities> {
     let entry = find_catalog_entry(model)?;
-    Some(NativeLimits::new(
-        entry.context_window,
-        entry.profile.map(|profile| profile.max_output_tokens),
-    ))
+    let profile = entry.profile;
+    Some(Capabilities {
+        reasoning_efforts: profile.map(|profile| EffortLevels::known(profile.effort_levels)),
+        ..Capabilities::limits(
+            entry.context_window,
+            None,
+            profile.map(|profile| profile.max_output_tokens),
+        )
+    })
 }
 
 pub(crate) fn effort(model: &str, label: &str) -> Option<EffortFit> {

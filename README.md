@@ -21,7 +21,7 @@ koaiu-dialect = { git = "https://github.com/hua0512/koaiu-rs" }
 serde_json = "1"
 ```
 
-Cargo writes the commit into your `Cargo.lock` and stays on it until you run `cargo update`. To choose the commit yourself, add `rev = "<commit>"`. If you add more of these packages, give them the same `git` and `rev`, so that their types match.
+All three libraries stay at `0.1.0` during development. Pin a Git revision for reproducible builds. Cargo writes the commit into your `Cargo.lock` and stays on it until you run `cargo update`. To choose the commit yourself, add `rev = "<commit>"`. If you add more of these packages, give them the same `git` and `rev`, so that their types match.
 
 ## Convert a request and its reply
 
@@ -110,13 +110,16 @@ With the feature `async-stream`, `reply.stream(source)` does the same for a `fut
 Add `koaiu-models` from the same source. The answers come from data in the package.
 
 ```rust
-use koaiu_models::{EffortFit, ModelQuery};
+use koaiu_models::{EffortFit, FactSource, ModelQuery};
 
 let model = ModelQuery { provider: "openai", id: "gpt-6-sol" }.resolve();
-assert_eq!(model.limits().output_tokens, Some(128_000));
-assert_eq!(model.catalog().and_then(|facts| facts.tools()), Some(true));
+let window = model.context_window().unwrap();
+assert_eq!((window.value, window.source), (1_050_000, FactSource::Vendor));
+assert_eq!(model.tools().map(|tools| tools.value), Some(true));
 assert_eq!(model.effort("minimal"), EffortFit::Unsupported);
 ```
+
+Each answer names its source: the vendor's documentation, or an entry of models.dev that nobody verified. [Its README](crates/koaiu-models/README.md) explains which one wins and how to add what you know yourself.
 
 ## Where to go next
 

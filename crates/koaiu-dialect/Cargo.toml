@@ -1,6 +1,6 @@
 [package]
 name = "koaiu-dialect"
-version = "0.3.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 description = "Paired request, JSON response and streaming conversion for model APIs"
@@ -20,8 +20,8 @@ async-stream = ["dep:futures-core", "dep:pin-project-lite", "dep:tokio"]
 all-features = true
 
 [dependencies]
-koaiu-protocol = { version = "0.2.0", path = "../koaiu-protocol" }
-koaiu-models = { version = "0.2.0", path = "../koaiu-models" }
+koaiu-protocol.workspace = true
+koaiu-models.workspace = true
 base64 = "0.23.1"
 bytes = "1.12.2"
 futures-core = { version = "0.3.34", optional = true }

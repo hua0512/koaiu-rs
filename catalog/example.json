@@ -2,25 +2,39 @@
   "openai": {
     "models": {
       "demo-almanac": {
-        "canonical_model_id": "demo-edition",
-        "modalities": {"input": ["text", "image"]},
+        "canonical_model_id": "openai/demo-edition",
+        "modalities": {"input": ["text", "image", "pdf"]},
         "reasoning": true,
         "reasoning_options": [{"type": "effort", "values": ["HIGH", "low", "low"]}],
         "structured_output": false,
         "tool_call": true,
-        "limit": {"context": 8192, "output": 128}
-      }
+        "limit": {"context": 8192, "input": 6144, "output": 128}
+      },
+      "glm-demo": {"tool_call": false, "limit": {"context": 100}}
+    }
+  },
+  "zhipuai": {
+    "models": {
+      "glm-demo": {"tool_call": true, "limit": {"context": 200}}
     }
   },
   "example-a": {
     "models": {
-      "demo-almanac": {"tool_call": false},
-      "demo-map": {"modalities": {"input": []}, "tool_call": true, "limit": {"context": 0}}
+      "demo-almanac": {
+        "modalities": {"input": ["text", "image"]},
+        "reasoning": true,
+        "reasoning_options": [{"type": "effort", "values": ["turbo"]}],
+        "tool_call": false,
+        "limit": {"context": 4096, "output": 128}
+      },
+      "demo-map": {"modalities": {"input": []}, "tool_call": true, "limit": {"context": 0}},
+      "glm-demo": {"tool_call": true, "limit": {"context": 200}}
     }
   },
   "example-b": {
     "models": {
-      "demo-map": {"modalities": {"input": []}, "tool_call": false}
+      "demo-map": {"modalities": {"input": []}, "tool_call": false},
+      "demo-note": {"name": "No capabilities"}
     }
   }
 }

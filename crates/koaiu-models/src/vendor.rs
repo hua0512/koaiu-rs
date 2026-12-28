@@ -261,10 +261,5 @@ pub fn is_native_model_provider(provider: &str, bare_model: &str) -> bool {
         return false;
     }
     let vendor = infer_model_vendor(bare_model);
-    vendor != "custom"
-        && (provider == vendor
-            || matches!(
-                (provider, vendor),
-                ("moonshotai", "moonshot") | ("x-ai", "xai") | ("zai", "zhipu")
-            ))
+    vendor != "custom" && (provider == vendor || crate::identity::is_vendors_own(provider, vendor))
 }

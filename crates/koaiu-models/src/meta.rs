@@ -1,7 +1,7 @@
 //! Meta Model API (Muse & SAM) model catalog, profiles, and effort normalization.
 
 use crate::{
-    EffortFit, NativeLimits, capabilities::canonical_effort, ingress::final_model_segment,
+    Capabilities, EffortFit, EffortLevels, facts::canonical_effort, ingress::final_model_segment,
 };
 
 const FULL_EFFORT_LEVELS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
@@ -343,12 +343,23 @@ pub(crate) fn canonical_reference_model(model: &str) -> Option<&'static str> {
     profile(model).map(|entry| entry.canonical_model)
 }
 
-pub(crate) fn limits(model: &str) -> Option<NativeLimits> {
+pub(crate) fn facts(model: &str) -> Option<Capabilities> {
     let entry = profile(model)?;
-    Some(NativeLimits::new(
+    let limits = Capabilities::limits(
         Some(entry.context_window),
+        None,
         Some(entry.max_output_tokens),
-    ))
+    );
+    Some(Capabilities {
+        reasoning_efforts: is_reasoning_text_model(model).then(|| {
+            EffortLevels::known(if entry.supports_max_effort {
+                &["minimal", "low", "medium", "high", "xhigh", "max"]
+            } else {
+                &["minimal", "low", "medium", "high", "xhigh"]
+            })
+        }),
+        ..limits
+    })
 }
 
 /// Meta's reasoning models reject `none`. Models without `max` stop at `xhigh`.

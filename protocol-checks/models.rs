@@ -3,7 +3,10 @@ use bytes::Bytes;
 use koaiu_dialect::{
     Dialect, DialectPair, ModelFacts, RequestOptions, RequestTranslation, diagnostics::Omission,
 };
-use koaiu_models::{EffortFit, ModelQuery, ResolvedModel, anthropic, openai, xai, zhipu};
+use koaiu_models::{
+    Capabilities, EffortFit, EffortLevels, Fact, FactSource, ModelQuery, ResolvedModel, anthropic,
+    canonical_model, kimi, minimax, openai, qwen, xai, zhipu,
+};
 use serde_json::{Value, json};
 
 const CHAT: Dialect = Dialect::OpenAiChatCompletions;
@@ -16,92 +19,272 @@ fn resolve<'a>(provider: &'a str, id: &'a str) -> ResolvedModel<'a> {
     ModelQuery { provider, id }.resolve()
 }
 
+fn value<T>(fact: Option<Fact<T>>) -> Option<T> {
+    fact.map(|fact| fact.value)
+}
+
+fn sources(model: &ResolvedModel<'_>) -> Vec<(FactSource, Option<&'static str>)> {
+    let entries = model.evidence();
+    entries
+        .map(|entry| (entry.source, entry.listed_as))
+        .collect()
+}
+
 #[test]
-fn provider_entries_win_over_global_ones() {
-    let known = resolve("anthropic", "claude-sonnet-4-5");
-    assert_eq!(known.catalog().unwrap().tools(), Some(true));
-    for spelling in [
-        " CLAUDE-SONNET-4-5 ",
-        "claude-sonnet-4-5[1m]",
-        "claude-sonnet-4-5 [1M]",
+fn spellings_find_the_entry_of_the_service() {
+    for (provider, id, listed) in [
+        ("anthropic", "claude-sonnet-5-5", "claude-sonnet-5-5"),
+        ("Anthropic", " CLAUDE-SONNET-5-5 ", "claude-sonnet-5-5"),
+        ("anthropic", "claude-sonnet-5.5[1m]", "claude-sonnet-5-5"),
+        (
+            "anthropic",
+            "anthropic/claude-sonnet-5-5 [1M]",
+            "claude-sonnet-5-5",
+        ),
+        ("moonshotai", "Kimi-K3", "kimi-k3"),
+        ("moonshot", "kimi/kimi-k3", "kimi-k3"),
+        ("minimax", "minimax-m4", "MiniMax-M4"),
+        ("x-ai", "grok-4-3", "grok-4.3"),
+        ("zhipu", "GLM-5.3", "glm-5.3"),
     ] {
-        assert_eq!(resolve("Anthropic", spelling).catalog(), known.catalog());
-    }
-    // An alias at the provider still beats an exact global entry.
-    for (provider, alias, model) in [
-        ("moonshotai", "moonshot", "Kimi-K3"),
-        ("x-ai", "xai", "grok-4-3"),
-        ("zai", "zhipu", "GLM-5.3"),
-    ] {
-        let facts = resolve(provider, model).catalog().unwrap();
-        assert!(facts.is_provider_scoped());
-        assert_eq!(Some(facts), resolve(alias, model).catalog());
-        let global = resolve("weather", model).catalog();
-        assert!(global.is_none_or(|facts| !facts.is_provider_scoped()));
+        let model = resolve(provider, id);
+        assert!(
+            sources(&model).contains(&(FactSource::Provider, Some(listed))),
+            "{provider} {id}"
+        );
+        // Another service has no claim to that entry, even if the same vendor
+        // runs it.
+        for other in ["weather", "moonshotai-cn", "minimax-coding-plan", "zai"] {
+            let elsewhere = resolve(other, id);
+            assert!(
+                elsewhere
+                    .evidence()
+                    .all(|e| e.source != FactSource::Provider),
+                "{other} {id}"
+            );
+        }
     }
     for id in ["demo-anemometer", "", "  ", "[1m]"] {
         let unknown = resolve("weather", id);
-        assert!(unknown.catalog().is_none());
-        assert_eq!(unknown.limits(), Default::default());
+        assert_eq!(unknown.evidence().count(), 0);
+        assert_eq!(unknown.prompt_limit(), None);
         assert_eq!(unknown.effort("high"), EffortFit::Unknown);
     }
 }
 
 #[test]
-fn missing_evidence_differs_from_a_negative_statement() {
-    let reasoning = |id| resolve("xai", id).catalog().map(|facts| facts.reasoning());
-    assert_eq!(reasoning("grok-4.5"), Some(Some(true)));
-    assert_eq!(reasoning("grok-imagine-image"), Some(Some(false)));
-    assert_eq!(reasoning("grok-99"), None);
-    // The entry exists and does not say which levels the model takes.
-    let old = resolve("zhipuai", "glm-4.6").catalog().unwrap();
+fn the_same_model_is_known_at_every_channel() {
+    use FactSource::{Catalog, Provider, Related, Vendor, VendorElsewhere};
+    // Service, name there, source of the context window and its size.
+    for (provider, id, source, window) in [
+        ("openai", "gpt-6-sol", Vendor, 1_050_000),
+        ("azure", "gpt-6-sol", Catalog, 1_050_000),
+        ("openrouter", "openai/gpt-6-sol", Catalog, 1_050_000),
+        ("bedrock", "global.openai.gpt-6-sol", Catalog, 1_050_000),
+        ("vertex", "claude-opus-4-7@default", Catalog, 1_000_000),
+        // The catalog does not have this name, or claims more than Anthropic.
+        ("azure", "mistral-5-0-flash", VendorElsewhere, 1_048_576),
+        ("moonshotai", "kimi-k3", Vendor, 1_048_576),
+        // Kimi documents "1M" for this one, which is not a number of tokens.
+        ("moonshotai", "kimi-k3.1-pro", Provider, 1_048_576),
+        ("openrouter", "moonshotai/kimi-k3", Catalog, 1_048_576),
+        ("bedrock", "global.moonshotai.kimi-k3", Catalog, 1_048_576),
+        (
+            "bedrock",
+            "jp.moonshotai.kimi-k3",
+            VendorElsewhere,
+            1_048_576,
+        ),
+        ("bedrock", "jp.moonshotai.kimi-k2.6", Related, 262_144),
+        (
+            "fireworks",
+            "accounts/fireworks/models/kimi-k3",
+            Catalog,
+            1_048_576,
+        ),
+        ("bedrock", "global.xai.grok-4.7", Catalog, 524_288),
+        ("xai", "grok-4.7", Provider, 500_000),
+    ] {
+        let found = resolve(provider, id).context_window().unwrap();
+        assert_eq!(
+            (found.source, found.value),
+            (source, window),
+            "{provider} {id}"
+        );
+    }
+    // The reply can be shorter at another service.
+    let reply = |provider, id| value(resolve(provider, id).max_output_tokens());
+    assert_eq!(reply("moonshotai", "kimi-k3"), Some(1_048_576));
+    assert_eq!(reply("bedrock", "global.moonshotai.kimi-k3"), Some(128_000));
+}
+
+#[test]
+fn similar_names_are_other_models() {
+    for id in [
+        "kimi-k30",
+        "kimi-k3-mini",
+        "k33",
+        "minimax-m40",
+        "qwen3.8-maxi",
+        "deepseek-v4-pro-0814x",
+        "grok-4.70",
+        "gpt-6-solar",
+        // Somebody's own model or deployment.
+        "acme/kimi-k3",
+        "acme/gpt-6-sol",
+        "openai/acme/gpt-6-sol",
+        "accounts/acme/models/kimi-k3",
+        "projects/p/locations/l/endpoints/42",
+        "arn:aws:bedrock:us-east-1:1:provisioned-model/kimi-k3",
+        "ft:gpt-6-sol:acme::x1",
+    ] {
+        let model = resolve("", id);
+        assert_eq!(value(model.context_window()), None, "{id}");
+        assert!(sources(&model).is_empty(), "{id}");
+        assert!(
+            !matches!(model.effort("high"), EffortFit::Accepted(_)),
+            "{id}"
+        );
+    }
+    // A fine-tune has its own entry, and the vendor's list is not claimed for it.
+    let tuned = resolve("", "glm-5.3-abliterated");
+    assert_eq!(tuned.effort("high"), EffortFit::Listed("high"));
     assert_eq!(
-        (old.reasoning(), old.reasoning_efforts()),
-        (Some(true), None)
+        resolve("", "glm-5.3").effort("high"),
+        EffortFit::Accepted("high")
     );
 }
 
 #[test]
-fn documented_limits_and_the_catalog_stay_apart() {
-    let sol = resolve("openai", "gpt-6.2-sol");
-    assert_eq!(sol.limits().input_tokens, Some(922_000));
-    assert_eq!(sol.limits().output_tokens, Some(128_000));
-    assert_eq!(sol.catalog().unwrap().context_window(), Some(1_050_000));
+fn missing_evidence_differs_from_a_negative_statement() {
+    let reasoning = |id| value(resolve("xai", id).reasoning());
+    assert_eq!(reasoning("grok-4.5"), Some(true));
+    assert_eq!(reasoning("grok-imagine-image"), Some(false));
+    assert_eq!(reasoning("grok-99"), None);
+    // The entry exists and does not say which levels the model takes.
+    let old = resolve("zhipuai", "glm-4.6");
+    assert_eq!(value(old.reasoning()), Some(true));
+    assert_eq!(old.reasoning_efforts(), None);
+    // A model that does not reason has no levels, and the source says so.
+    let image = resolve("moonshotai", "kimi-k2-0905");
+    assert_eq!(value(image.reasoning()), Some(false));
+    let levels = image.reasoning_efforts().unwrap();
+    assert!(levels.value.is_empty() && !levels.source.is_verified());
+    assert_eq!(image.effort("high"), EffortFit::Unlisted);
+}
 
-    let limits = |id| {
-        let limits = resolve("", id).limits();
-        (limits.input_tokens, limits.output_tokens)
+#[test]
+fn context_input_and_output_stay_apart() {
+    let sol = resolve("openai", "gpt-6.2-sol");
+    assert_eq!(value(sol.context_window()), Some(1_050_000));
+    assert_eq!(value(sol.max_input_tokens()), Some(922_000));
+    assert_eq!(value(sol.prompt_limit()), Some(922_000));
+    assert_eq!(value(sol.max_output_tokens()), Some(128_000));
+    // Gemini documents limits for the input and the output instead.
+    let flash = resolve("", "models/gemini-2.5-flash").native().facts();
+    assert_eq!(flash.max_input_tokens, Some(1_048_576));
+    assert_eq!(flash.max_output_tokens, Some(65_536));
+
+    let native = |id| {
+        let facts = resolve("", id).native().facts();
+        (facts.context_window, facts.max_output_tokens)
     };
-    assert_eq!(
-        limits("us.anthropic.claude-opus-4-1-20250805-v1:0"),
-        (Some(200_000), None)
-    );
-    assert_eq!(
-        limits("models/gemini-2.5-pro"),
-        (Some(1_048_576), Some(65_536))
-    );
-    assert_eq!(limits("muse-ember-1.1"), (Some(1_048_576), Some(524_288)));
-    assert_eq!(
-        limits("mistral-5-flash:batch"),
-        (Some(1_048_576), Some(262_144))
-    );
-    // The vendor documents no token limits for these.
-    assert_eq!(limits("muse-image-1.0"), (None, None));
-    assert_eq!(limits("subq-snap-1.3"), (Some(393_216), None));
-    // A family name is not a limit.
-    for id in [
-        "claude-opus-9",
-        "gpt-9",
-        "gemini-9-pro",
-        "muse-spark-9",
-        "subq-savant-9",
+    for (id, limits) in [
+        (
+            "us.anthropic.claude-opus-4-1-20250805-v1:0",
+            (Some(200_000), None),
+        ),
+        ("muse-ember-1.1", (Some(1_048_576), Some(524_288))),
+        ("mistral-5-flash:batch", (Some(1_048_576), Some(262_144))),
+        ("deepseek-ai/DeepSeek-V4-Pro-0813", (Some(1_000_000), None)),
+        // The vendor documents no token limits for these.
+        ("muse-image-1.0", (None, None)),
+        ("subq-snap-1.3", (Some(393_216), None)),
+        // A family name is not a limit.
+        ("claude-opus-9", (None, None)),
+        ("gpt-9", (None, None)),
+        ("gemini-9-pro", (None, None)),
+        ("muse-spark-9", (None, None)),
+        ("subq-savant-9", (None, None)),
     ] {
-        assert_eq!(limits(id), (None, None), "{id}");
+        assert_eq!(native(id), limits, "{id}");
+    }
+    // Entries of the catalog that claim more than the vendor documents.
+    for (provider, id, documented, source) in [
+        ("subq", "subq-savant-1.4", 128_000, FactSource::Vendor),
+        (
+            "vertex",
+            "google-vertex/gemini-4-argon",
+            65_536,
+            FactSource::VendorElsewhere,
+        ),
+        (
+            "meta",
+            "meta/muse-spark-1.3-contributor",
+            131_072,
+            FactSource::Vendor,
+        ),
+        ("alibaba", "qwen4-max", 131_072, FactSource::Vendor),
+    ] {
+        let model = resolve(provider, id);
+        let limit = model.max_output_tokens().unwrap();
+        assert_eq!((limit.value, limit.source), (documented, source));
+        assert!(
+            model
+                .evidence()
+                .any(|entry| entry.facts.max_output_tokens > Some(documented)),
+            "{id}"
+        );
+    }
+}
+
+/// Levels that nothing confirms for the service.
+#[test]
+fn listed_levels_are_answered_and_marked() {
+    use EffortFit::{Listed, Unlisted};
+    for (provider, id, levels) in [
+        // The vendor documents these for its own service.
+        (
+            "openrouter",
+            "moonshotai/kimi-k3",
+            &["low", "high", "max"][..],
+        ),
+        (
+            "openrouter",
+            "qwen/qwen3.8-max",
+            &["low", "medium", "xhigh"],
+        ),
+        (
+            "minimax-coding-plan",
+            "MiniMax-M4",
+            &["low", "medium", "high", "xhigh", "max"],
+        ),
+        // This crate has no rule for the names of a plan.
+        (
+            "kimi-code-plan-global",
+            "k3",
+            &["none", "low", "high", "max"],
+        ),
+        ("", "k3-256k", &["none", "low", "high", "max"]),
+    ] {
+        let model = resolve(provider, id);
+        let listed = model.reasoning_efforts().unwrap();
+        assert!(listed.value.iter().eq(levels.iter().copied()), "{id}");
+        assert!(!listed.source.is_verified());
+        for label in ["none", "minimal", "low", "medium", "high", "xhigh", "max"] {
+            let expected = if levels.contains(&label) {
+                Listed(label)
+            } else {
+                Unlisted
+            };
+            assert_eq!(model.effort(label), expected, "{id} {label}");
+            assert_eq!(model.effort(label).level(), None);
+        }
     }
 }
 
 #[test]
-fn effort_levels_follow_each_model() {
+fn published_rules_follow_each_model() {
     use EffortFit::{Accepted, Substituted, Unknown, Unsupported};
     for (id, label, expected) in [
         ("claude-opus-5-6", "MAX", Accepted("max")),
@@ -125,9 +308,34 @@ fn effort_levels_follow_each_model() {
         ("mistral-large-4", "max", Substituted("high")),
         ("mistral-5-nano", "medium", Substituted("high")),
         ("mistral-small-2603", "none", Accepted("none")),
+        // Direct Kimi and MiniMax API, and Alibaba's Chat Completions.
+        ("kimi-k3", "high", Accepted("high")),
+        ("kimi-k3.1-pro-highspeed", "medium", Unsupported),
+        ("kimi-k3-1-pro", "none", Unsupported),
+        ("kimi-k3.2-flash", "medium", Accepted("medium")),
+        ("kimi-k3.2-pro", "high", Unknown),
+        ("minimax-m4-highspeed", "xhigh", Accepted("xhigh")),
+        ("MiniMax-M3.1-Flash", "none", Unsupported),
+        ("MiniMax-M3", "high", Unsupported),
+        ("MiniMax-M2.7", "high", Unknown),
+        ("qwen4-max", "none", Accepted("none")),
+        ("qwen4-max", "minimal", Substituted("low")),
+        ("qwen4-35b-a3b", "medium", Substituted("high")),
+        ("qwen4-35b-a3b", "max", Substituted("xhigh")),
+        ("qwen3.8-flash", "medium", Accepted("medium")),
+        ("qwen3-8-max-0902", "high", Substituted("xhigh")),
+        ("qwen3.6-flash", "none", Accepted("none")),
+        ("qwen3.8-2.4t-a95b", "none", Unknown),
+        ("qwen3.8-max-0903", "high", Unknown),
+        ("qwen4-max:free", "high", Unknown),
         ("subq-savant-1.4", "medium", Substituted("high")),
         ("subq-savant-1.4", "none", Unsupported),
         ("deepseek-v4-pro", "medium", Unsupported),
+        ("deepseek-ai/DeepSeek-V4-Pro-0813", "max", Accepted("max")),
+        ("bedrock/us.xai.grok-4.7", "xhigh", Accepted("xhigh")),
+        ("azure/grok-4-3", "max", Substituted("high")),
+        ("glm-5.3-air", "low", Unknown),
+        ("glm-5.3-air", "medium", Substituted("high")),
         ("models/gemini-4-carbon", "high", Accepted("high")),
         ("models/gemini-4-carbon", "xhigh", Unsupported),
         // This model takes a token budget.
@@ -140,12 +348,111 @@ fn effort_levels_follow_each_model() {
         ("subq-savant-9", "minimal", Substituted("low")),
         ("glm-9", "max", Unknown),
     ] {
-        assert_eq!(resolve("", id).effort(label), expected, "{id} {label}");
+        let native = resolve("", id).native();
+        assert_eq!(native.effort(label), expected, "{id} {label}");
     }
     let spark = resolve("meta", "muse-spark-1.3");
     assert_eq!(spark.effort("minimal"), Accepted("minimal"));
     assert_eq!(spark.messages_effort("minimal"), Substituted("low"));
     assert_eq!(spark.messages_effort("max"), Accepted("max"));
+}
+
+/// Kimi's own API and Alibaba offer different levels for the same model.
+/// Alibaba documents low, medium, high and max for `kimi-k3.1-pro`, and only max
+/// for `kimi/kimi-k3.1-pro`:
+/// <https://www.alibabacloud.com/help/en/model-studio/qwen-api-via-openai-chat-completions/>.
+/// The included catalog does not have these statements.
+#[test]
+fn a_model_keeps_the_levels_of_each_service() {
+    use EffortFit::{Accepted, Listed, Unknown, Unlisted, Unsupported};
+    let at_kimi = resolve("moonshotai", "kimi-k3.1-pro");
+    assert_eq!(at_kimi.effort("low"), Accepted("low"));
+    assert_eq!(at_kimi.effort("medium"), Unsupported);
+
+    // Kimi's documentation does not confirm or deny anything here.
+    let at_alibaba = resolve("alibaba", "kimi-k3.1-pro");
+    assert_eq!(at_alibaba.effort("low"), Listed("low"));
+    assert_eq!(at_alibaba.effort("medium"), Unlisted);
+    let other_offering = resolve("alibaba", "kimi/kimi-k3.1-pro");
+    assert_eq!(value(other_offering.reasoning()), Some(true));
+    assert_eq!(other_offering.reasoning_efforts(), None);
+    assert_eq!(other_offering.effort("low"), Unknown);
+
+    let documented = |labels: &[&str]| {
+        let mut facts = Capabilities::default();
+        facts.reasoning_efforts = EffortLevels::from_labels(labels);
+        facts
+    };
+    let at_alibaba = at_alibaba.with_local(documented(&["low", "medium", "high", "max"]));
+    assert_eq!(at_alibaba.effort("medium"), Accepted("medium"));
+    let other_offering = other_offering.with_local(documented(&["max"]));
+    assert_eq!(other_offering.effort("low"), Unsupported);
+    let shared = EffortLevels::shared_by([&at_kimi, &at_alibaba, &other_offering]);
+    assert!(shared.unwrap().iter().eq(["max"]));
+}
+
+#[test]
+fn smaller_and_undecided_models_are_not_widened() {
+    let window = |provider, id| value(resolve(provider, id).context_window());
+    assert_eq!(window("", "k3-256k"), Some(262_144));
+    assert_eq!(window("kimi-code-plan-global", "k3-256k"), Some(262_144));
+    assert_eq!(canonical_model("k3-256k"), None);
+    assert_eq!(canonical_model("k3"), Some("kimi-k3"));
+    assert!(kimi::is_k3_model("k3-256k"));
+    // "1M" is not a number of tokens, and a window is not a limit for a reply.
+    let flash = resolve("moonshotai", "kimi-k3.2-flash").native().facts();
+    assert_eq!(
+        (flash.context_window, flash.max_output_tokens),
+        (None, None)
+    );
+    assert_eq!(
+        kimi::profile("kimi-k3.2-flash").unwrap().default_effort,
+        "max"
+    );
+    assert_eq!(kimi::profile("k3.2-flash"), None);
+
+    // A switch is not a level.
+    let m3 = resolve("minimax", "MiniMax-M3");
+    assert_eq!(value(m3.reasoning()), Some(true));
+    assert!(m3.reasoning_efforts().unwrap().value.is_empty());
+    let [m3, m4] = ["MiniMax-M3", "minimax-m4"].map(|id| minimax::profile(id).unwrap());
+    assert!(m3.thinking_toggle && !m4.thinking_toggle);
+    assert_eq!((m3.default_effort, m4.default_effort), (None, Some("max")));
+}
+
+#[test]
+fn limits_of_qwen_depend_on_thinking() {
+    let limits = |id, thinking| {
+        let facts = qwen::limits(id, thinking)?;
+        assert_eq!(facts.context_window, Some(1_000_000));
+        Some((facts.max_input_tokens?, facts.max_output_tokens?))
+    };
+    assert_eq!(limits("qwen4-max", false), Some((991_808, 131_072)));
+    assert_eq!(limits("qwen4-max", true), Some((983_616, 262_144)));
+    for id in ["qwen3.8-max", "qwen3.8-flash"] {
+        assert_eq!(limits(id, false), Some((991_808, 131_072)));
+        assert_eq!(limits(id, true), Some((983_616, 131_072)));
+    }
+    assert_eq!(limits("qwen3.8-max-0902", true), None);
+
+    // Without the mode only the smaller numbers are safe, although the catalog
+    // lists the larger one.
+    let model = resolve("alibaba", "qwen4-max");
+    assert_eq!(value(model.prompt_limit()), Some(983_616));
+    assert_eq!(value(model.max_output_tokens()), Some(131_072));
+    let thinking = model.with_local(qwen::limits("qwen4-max", true).unwrap());
+    assert_eq!(value(thinking.max_output_tokens()), Some(262_144));
+
+    // The levels are documented for Chat Completions only.
+    assert_eq!(model.effort("high"), EffortFit::Accepted("high"));
+    assert_eq!(model.effort("medium"), EffortFit::Substituted("high"));
+    assert_eq!(model.messages_effort("high"), EffortFit::Listed("high"));
+    assert_eq!(model.messages_effort("medium"), EffortFit::Unknown);
+    assert_eq!(model.native().messages_effort("high"), EffortFit::Unknown);
+    assert_eq!(
+        qwen::chat_profile("qwen4-max").unwrap().default_effort,
+        "high"
+    );
 }
 
 #[test]
@@ -208,6 +515,24 @@ fn send(
         .map_err(|error| error.to_string())?;
     let body = serde_json::from_slice(sent.body()).unwrap();
     Ok((sent, body))
+}
+
+/// A host that maps levels itself keeps `max` where the vendor documents it.
+#[test]
+fn the_highest_level_is_kept_where_the_vendor_documents_it() {
+    for (model, expected) in [
+        ("kimi-k3", "max"),
+        ("moonshotai/kimi-k3.1-pro-highspeed", "max"),
+        ("MiniMax-M4-Highspeed", "max"),
+        ("minimax-m3.1-flash", "max"),
+        // It takes no level, so nothing is claimed.
+        ("MiniMax-M3", "xhigh"),
+        ("qwen4-max", "xhigh"),
+        ("demo-anemometer", "xhigh"),
+    ] {
+        let kept = koaiu_dialect::reasoning::translated_effort(MESSAGES, CHAT, model, "max");
+        assert_eq!(kept, expected, "{model}");
+    }
 }
 
 /// An alias that follows the rules of a model converts exactly like it, also

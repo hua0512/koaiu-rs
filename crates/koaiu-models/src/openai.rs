@@ -1,6 +1,6 @@
 //! OpenAI and Codex model catalog, identities, profiles, and capabilities.
 
-use crate::{EffortFit, NativeLimits, ingress::final_model_segment};
+use crate::{Capabilities, EffortFit, EffortLevels, ingress::final_model_segment};
 
 /// Guardian automatic subagent review model identifier on Codex surfaces.
 pub const CODEX_GUARDIAN_REVIEW_MODEL: &str = "codex-auto-review";
@@ -343,15 +343,10 @@ pub fn is_decision_model(model: &str) -> bool {
     canonical_gpt6(model) == Some("gpt-6-luna")
 }
 
-/// Documented native context window (or input cap) for OpenAI text models.
+/// Documented context window of text models before GPT-6.
 ///
 /// Unknown model IDs and snapshots return `None`.
-#[must_use]
 fn context_window(model: &str) -> Option<u64> {
-    let model = model.trim();
-    if let Some(profile) = gpt6_profile(model) {
-        return Some(profile.max_input_tokens.unwrap_or(profile.context_window));
-    }
     const OPENAI_MODELS: &[(&str, Option<&str>, u64)] = &[
         ("gpt-5", Some("2025-08-07"), 400_000),
         ("gpt-5-mini", Some("2025-08-07"), 400_000),
@@ -388,9 +383,18 @@ fn context_window(model: &str) -> Option<u64> {
     matches!(model, "gpt-4o-2024-08-06" | "gpt-4o-2024-05-13").then_some(128_000)
 }
 
-pub(crate) fn limits(model: &str) -> Option<NativeLimits> {
-    let output = gpt6_profile(model).map(|profile| profile.max_output_tokens);
-    Some(NativeLimits::new(Some(context_window(model)?), output))
+pub(crate) fn facts(model: &str) -> Option<Capabilities> {
+    let Some(profile) = gpt6_profile(model) else {
+        return context_window(model).map(|window| Capabilities::limits(Some(window), None, None));
+    };
+    Some(Capabilities {
+        reasoning_efforts: Some(EffortLevels::known(profile.effort_levels)),
+        ..Capabilities::limits(
+            Some(profile.context_window),
+            profile.max_input_tokens,
+            Some(profile.max_output_tokens),
+        )
+    })
 }
 
 pub(crate) fn effort(model: &str, label: &str) -> Option<EffortFit> {

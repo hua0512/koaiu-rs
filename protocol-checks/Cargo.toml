@@ -1,6 +1,6 @@
 [package]
 name = "protocol-checks"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
@@ -15,9 +15,9 @@ async-stream = ["koaiu-dialect/async-stream"]
 [dev-dependencies]
 bytes = "1.12.2"
 futures = "0.3.34"
-koaiu-dialect = { path = "../crates/koaiu-dialect", version = "0.3.0" }
-koaiu-models = { path = "../crates/koaiu-models", version = "0.2.0" }
-koaiu-protocol = { path = "../crates/koaiu-protocol", version = "0.2.0" }
+koaiu-dialect.workspace = true
+koaiu-models.workspace = true
+koaiu-protocol.workspace = true
 serde_json = "1.0.157"
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "time"] }
 

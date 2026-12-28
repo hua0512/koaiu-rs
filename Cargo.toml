@@ -3,8 +3,14 @@ resolver = "3"
 members = ["crates/koaiu-protocol", "crates/koaiu-models", "crates/koaiu-dialect", "protocol-checks"]
 
 [workspace.package]
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.101.0"
 license = "MIT"
 repository = "https://github.com/hua0512/koaiu-rs"
 publish = false
+
+[workspace.dependencies]
+koaiu-protocol = { path = "crates/koaiu-protocol", version = "=0.1.0" }
+koaiu-models = { path = "crates/koaiu-models", version = "=0.1.0" }
+koaiu-dialect = { path = "crates/koaiu-dialect", version = "=0.1.0" }

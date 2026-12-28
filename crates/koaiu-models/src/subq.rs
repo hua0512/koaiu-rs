@@ -1,6 +1,6 @@
 //! SubQ (Subquadratic) model catalog, aliases, profiles, and effort normalization.
 
-use crate::{EffortFit, NativeLimits, ingress::final_model_segment};
+use crate::{Capabilities, EffortFit, EffortLevels, ingress::final_model_segment};
 
 const SAVANT_EFFORT_LEVELS: &[&str] = &["low", "high", "max"];
 const TEXT_AND_IMAGE_MODALITIES: &[&str] = &["text", "image"];
@@ -125,12 +125,17 @@ pub(crate) fn canonical_reference_model(model: &str) -> Option<&'static str> {
     profile(model).map(|entry| entry.canonical_model)
 }
 
-pub(crate) fn limits(model: &str) -> Option<NativeLimits> {
+pub(crate) fn facts(model: &str) -> Option<Capabilities> {
     let entry = profile(model)?;
-    Some(NativeLimits::new(
-        Some(entry.context_window),
-        Some(entry.max_output_tokens),
-    ))
+    Some(Capabilities {
+        reasoning_efforts: is_savant_model(model)
+            .then(|| EffortLevels::known(SAVANT_EFFORT_LEVELS)),
+        ..Capabilities::limits(
+            Some(entry.context_window),
+            None,
+            Some(entry.max_output_tokens),
+        )
+    })
 }
 
 /// Savant has three levels, always reasons and rejects `none`.

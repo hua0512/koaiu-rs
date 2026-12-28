@@ -389,7 +389,7 @@ pub fn openai_value_has_thinking_enabled(value: &serde_json::Value) -> bool {
 }
 
 fn is_passback_required_model(id: &str) -> bool {
-    koaiu_models::kimi::canonical_k3(id).is_some()
+    koaiu_models::kimi::is_k3_model(id)
         || koaiu_models::deepseek::is_deepseek_model(id)
         || id.starts_with("kimi-")
         || id.starts_with("moonshot-")

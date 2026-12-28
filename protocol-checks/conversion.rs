@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use koaiu_dialect::DialectPair;
-use koaiu_models::{CatalogFacts, ModelQuery};
+use koaiu_models::{Fact, ModelQuery};
 use koaiu_protocol::Dialect;
 use sample::Forecast;
 
@@ -28,13 +28,12 @@ fn measure<T>(name: &str, count: u32, mut operation: impl FnMut() -> T) {
     );
 }
 
-fn lookup(id: &str) -> Option<&'static CatalogFacts> {
-    ModelQuery {
-        provider: "anthropic",
-        id,
-    }
-    .resolve()
-    .catalog()
+/// What a host asks before a request: tools, both limits and one level.
+fn questions(provider: &str, id: &str) -> Option<Fact<bool>> {
+    let model = ModelQuery { provider, id }.resolve();
+    black_box((model.prompt_limit(), model.max_output_tokens()));
+    black_box(model.effort(black_box("high")));
+    model.tools()
 }
 
 /// A Messages history with tool calls, about `turns` times 1.2 KiB.
@@ -60,16 +59,20 @@ fn history(turns: usize) -> Bytes {
 
 fn main() {
     let start = Instant::now();
-    let first = lookup("claude-sonnet-4-5").unwrap();
-    println!("First catalog lookup {:?}", start.elapsed());
-    assert_eq!(first.tools(), Some(true));
-    for (kind, id) in [
-        ("exact", "claude-sonnet-4-5"),
-        ("normalized", "CLAUDE-SONNET-4-5"),
-        ("absent", "demo-anemometer"),
+    let first = questions("anthropic", "claude-sonnet-5-5");
+    println!("First model lookup {:?}", start.elapsed());
+    assert!(first.unwrap().value);
+    for (kind, provider, id) in [
+        ("exact", "anthropic", "claude-sonnet-5-5"),
+        ("other spelling", "anthropic", "CLAUDE-SONNET-5-5"),
+        ("catalog only", "openrouter", "stepfun/step-3.7-flash"),
+        ("related", "bedrock", "jp.moonshotai.kimi-k3"),
+        ("absent", "anthropic", "demo-anemometer"),
     ] {
-        assert_eq!(lookup(id).is_some(), kind != "absent");
-        measure(&format!("catalog {kind}"), 20_000, || lookup(black_box(id)));
+        assert_eq!(questions(provider, id).is_some(), kind != "absent");
+        measure(&format!("model {kind}"), 20_000, || {
+            questions(black_box(provider), black_box(id))
+        });
     }
 
     let native = DialectPair {

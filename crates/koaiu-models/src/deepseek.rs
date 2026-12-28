@@ -1,6 +1,6 @@
 //! DeepSeek model catalog, family identification, and published profiles.
 
-use crate::{EffortFit, NativeLimits, ingress::final_model_segment};
+use crate::{Capabilities, EffortFit, EffortLevels, Modalities, ingress::final_model_segment};
 
 const DEEPSEEK_EFFORT_LEVELS: &[&str] = &["low", "high", "max"];
 const TEXT_ONLY_MODALITIES: &[&str] = &["text"];
@@ -74,12 +74,16 @@ pub fn canonical_reference_model(model: &str) -> Option<&'static str> {
     })
 }
 
-pub(crate) fn limits(model: &str) -> Option<NativeLimits> {
-    let window = profile(model)?.context_window;
-    Some(NativeLimits::new(Some(window), None))
+pub(crate) fn facts(model: &str) -> Option<Capabilities> {
+    let profile = profile(canonical_reference_model(model)?)?;
+    Some(Capabilities {
+        input: Modalities::from_names(profile.input_modalities),
+        reasoning_efforts: Some(EffortLevels::known(profile.effort_levels)),
+        ..Capabilities::limits(Some(profile.context_window), None, None)
+    })
 }
 
 pub(crate) fn effort(model: &str, label: &str) -> Option<EffortFit> {
-    let profile = profile(model)?;
+    let profile = profile(canonical_reference_model(model)?)?;
     Some(EffortFit::from_levels(label, profile.effort_levels))
 }

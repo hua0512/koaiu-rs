@@ -33,7 +33,9 @@ check_docs() {
 
 check_examples() {
     cargo run --frozen --quiet -p koaiu-protocol --example counts
-    cargo run --frozen --quiet -p koaiu-models --example capabilities
+    for example in lookup conflict unknown; do
+        cargo run --frozen --quiet -p koaiu-models --example "$example"
+    done
     for example in round_trip host bridge attempts; do
         cargo run --frozen --quiet -p koaiu-dialect --example "$example"
     done
