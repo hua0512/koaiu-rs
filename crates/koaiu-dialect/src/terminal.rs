@@ -30,7 +30,7 @@ use crate::{
         },
         responses::terminal::{
             ResponsesTerminalKind, classify_openai_transient_capacity, classify_responses_terminal,
-            is_openai_deterministic_client_code, is_openai_request_rejection_code,
+            is_cut_short, is_openai_deterministic_client_code, is_openai_request_rejection_code,
             is_openai_spend_limit_code, is_openai_tool_rate_limit_code, is_safety_trigger_code,
             is_statusless_request_error, responses_error_message, responses_error_object,
         },
@@ -662,17 +662,17 @@ impl Terminal {
                 let response = value.get("response").unwrap_or(value);
                 let status = response.get("status").and_then(Value::as_str);
                 let kind = value.get("type").and_then(Value::as_str);
+                if is_cut_short(value) {
+                    let reason = response.pointer("/incomplete_details/reason");
+                    let reason = reason.and_then(Value::as_str).unwrap_or("unknown");
+                    let stop = if reason == "content_filter" {
+                        IrStopReason::ContentFilter
+                    } else {
+                        IrStopReason::MaxTokens
+                    };
+                    return Some(Self::stopped(stop, reason));
+                }
                 match (kind, status) {
-                    (Some("response.incomplete"), _) | (_, Some("incomplete")) => {
-                        let reason = response.pointer("/incomplete_details/reason");
-                        let reason = reason.and_then(Value::as_str).unwrap_or("unknown");
-                        let stop = if reason == "content_filter" {
-                            IrStopReason::ContentFilter
-                        } else {
-                            IrStopReason::MaxTokens
-                        };
-                        Some(Self::stopped(stop, reason))
-                    }
                     (Some("response.completed" | "response.done"), _) => Some(Self::Completed),
                     // An output item has a status of its own.
                     (None, Some("completed")) => Some(Self::Completed),

@@ -36,10 +36,12 @@ check_examples() {
     for example in lookup conflict unknown; do
         cargo run --frozen --quiet -p koaiu-models --example "$example"
     done
-    for example in round_trip host bridge attempts; do
+    for example in round_trip host bridge attempts usage history; do
         cargo run --frozen --quiet -p koaiu-dialect --example "$example"
     done
-    cargo run --frozen --quiet -p koaiu-dialect --features async-stream --example stream
+    for example in stream usage; do
+        cargo run --frozen --quiet -p koaiu-dialect --features async-stream --example "$example"
+    done
 }
 
 # An application with its own dependencies, features and target directory.

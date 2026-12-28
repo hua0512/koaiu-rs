@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::{
     Dialect, Result,
     dialects::responses::{
-        self, is_server_side_custom_tool_call,
+        is_server_side_custom_tool_call,
         normalizer::json_timestamp_u64,
         terminal::{
             ResponsesTerminalKind, classify_responses_terminal, is_statusless_request_error,
@@ -22,6 +22,7 @@ use crate::{
     },
     sse::SseEvent,
     translate::MAX_SSE_EVENT_BYTES,
+    usage::{self, Readings},
 };
 
 use super::MAX_RECOVERED_PARTS;
@@ -76,14 +77,7 @@ pub(crate) struct ResponsesStreamIn {
     delivered_signature_bytes: usize,
     search_calls: HashSet<String>,
     search_call_bytes: usize,
-    tokens: responses::ReportedTokens,
-    cached_input_tokens: Option<u64>,
-    cache_writes: koaiu_protocol::CacheWriteTiers,
-    audio_input_tokens: Option<u64>,
-    audio_output_tokens: Option<u64>,
-    reasoning_tokens: Option<u64>,
-    input_image_tokens: Option<u64>,
-    output_image_tokens: Option<u64>,
+    usage: Readings,
 }
 
 impl ResponsesStreamIn {
@@ -321,85 +315,18 @@ impl ResponsesStreamIn {
     }
 
     fn capture_usage(&mut self, usage: Option<&Value>) {
-        let Some(usage) = usage.filter(|value| value.is_object()) else {
-            return;
-        };
-        self.tokens.observe(usage);
-        self.audio_input_tokens = usage
-            .pointer("/input_tokens_details/audio_tokens")
-            .and_then(Value::as_u64)
-            .or(self.audio_input_tokens);
-        self.audio_output_tokens = usage
-            .pointer("/output_tokens_details/audio_tokens")
-            .and_then(Value::as_u64)
-            .or(self.audio_output_tokens);
-        if let Some(cached) = usage
-            .pointer("/input_tokens_details/cached_tokens")
-            .and_then(Value::as_u64)
-        {
-            self.cached_input_tokens = Some(cached);
-        }
-        if let Some(image) = usage
-            .pointer("/input_tokens_details/image_tokens")
-            .and_then(Value::as_u64)
-        {
-            self.input_image_tokens = Some(image);
-        }
-        if let Some(count) = usage
-            .pointer("/input_tokens_details/cache_write_tokens")
-            .or_else(|| usage.get("cache_creation_input_tokens"))
-        {
-            self.cache_writes.reported_total = count.as_u64();
-            self.cache_writes.invalid_total = self.cache_writes.reported_total.is_none();
-        }
-        if let Some(details) = usage.pointer("/input_tokens_details/cache_write_tokens_details") {
-            responses::observe_cache_write_tiers(&mut self.cache_writes, details);
-        }
-        if let Some(reasoning) = usage
-            .pointer("/output_tokens_details/reasoning_tokens")
-            .and_then(Value::as_u64)
-        {
-            self.reasoning_tokens = Some(reasoning);
-        }
-        if let Some(image) = usage
-            .pointer("/output_tokens_details/image_tokens")
-            .and_then(Value::as_u64)
-        {
-            self.output_image_tokens = Some(image);
+        if let Some(usage) = usage {
+            self.usage.observe(usage::RESPONSES, usage);
         }
     }
 
     fn snapshot_usage(&self) -> Option<IrUsage> {
-        let (input_tokens, output_tokens) = self.tokens.complete()?;
-        let written = (!self.cache_writes.invalid_total)
-            .then(|| {
-                self.cache_writes
-                    .reported_total
-                    .or_else(|| self.cache_writes.lifetime_total())
-            })
-            .flatten();
-        let has_cache_write_tiers = self.cache_writes.reported_total.is_some()
-            || self.cache_writes.invalid_total
-            || self.cache_writes.ttl_30m_tokens.is_some()
-            || self.cache_writes.ttl_12h_tokens.is_some();
+        let usage = self.usage.to_ir()?;
         Some(IrUsage {
-            input_tokens,
-            output_tokens,
-            total_tokens: input_tokens.checked_add(output_tokens),
-            cache_read_tokens: self.cached_input_tokens,
-            cache_creation_tokens: written,
-            cache_creation_5m_tokens: 0,
-            cache_creation_1h_tokens: 0,
-            cache_write_tiers: has_cache_write_tiers.then_some(self.cache_writes),
-            reasoning_tokens: self.reasoning_tokens,
-            input_image_tokens: self.input_image_tokens,
-            output_image_tokens: self.output_image_tokens,
-            audio_input_tokens: self.audio_input_tokens,
-            audio_output_tokens: self.audio_output_tokens,
-            tool_use_prompt_tokens: None,
+            total_tokens: usage.input_tokens.checked_add(usage.output_tokens),
             web_search_requests: (!self.search_calls.is_empty())
                 .then_some(self.search_calls.len() as u64),
-            web_fetch_requests: None,
+            ..usage
         })
     }
 

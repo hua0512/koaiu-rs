@@ -111,13 +111,19 @@ impl ResponsesMetadataNormalizer {
 }
 
 /// Rewrite the legacy `response.done` terminal into the canonical
-/// `response.completed` shape before a Responses-aware machine consumes it.
+/// `response.completed` or `response.incomplete` shape before a
+/// Responses-aware machine consumes it.
 pub(crate) fn normalize_responses_done_terminal(event: &mut SseEvent) {
     if event.data.get("type").and_then(Value::as_str) != Some("response.done") {
         return;
     }
-    event.data["type"] = Value::String("response.completed".to_owned());
-    event.event = Some("response.completed".to_owned());
+    let kind = if super::terminal::is_cut_short(&event.data) {
+        "response.incomplete"
+    } else {
+        "response.completed"
+    };
+    event.data["type"] = kind.into();
+    event.event = Some(kind.to_owned());
 }
 
 pub(crate) fn json_timestamp_u64(value: &Value) -> Option<u64> {
@@ -136,6 +142,8 @@ pub(crate) fn unix_timestamp() -> u64 {
         .as_secs()
 }
 
+/// The reason on a terminal event whose output cannot be put back in full.
+pub(super) const LOST_OUTPUT: &str = "incomplete_output";
 const MAX_RESPONSES_DONE_ITEMS: usize = 256;
 const MAX_RESPONSES_DONE_ITEM_BYTES: usize = 4 * 1024 * 1024;
 
@@ -375,7 +383,7 @@ impl ResponsesTerminalOutputNormalizer {
         let nominal_completion = matches!(
             event.get("type").and_then(Value::as_str),
             Some("response.completed" | "response.done")
-        );
+        ) && !super::terminal::is_cut_short(event);
         let Some(response) = event
             .get_mut("response")
             .and_then(serde_json::Value::as_object_mut)
@@ -415,7 +423,7 @@ impl ResponsesTerminalOutputNormalizer {
                 response.insert("status".to_owned(), "incomplete".into());
                 response.insert(
                     "incomplete_details".to_owned(),
-                    serde_json::json!({"reason":"incomplete_output"}),
+                    serde_json::json!({"reason":LOST_OUTPUT}),
                 );
                 if event
                     .get("type")

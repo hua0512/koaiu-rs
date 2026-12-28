@@ -687,6 +687,39 @@ fn a_search_result_keeps_reasoning_linked_to_its_signature() {
     assert_eq!(blocks[0].1, "cloudy latersealed");
 }
 
+/// Some services end every reply with `response.done`, and some of these say
+/// only in the details that it was cut short.
+#[test]
+fn a_legacy_last_event_can_say_that_the_reply_was_cut_short() {
+    let events = |kind: &str, status: Option<&str>| {
+        let mut events = opening(RESPONSES);
+        let call = json!({"type":"function_call","id":"f","call_id":"c","name":"weather",
+            "arguments":""});
+        events.push(item("added", 1, call));
+        events.push(json!({"type":"response.function_call_arguments.delta",
+            "output_index":1,"delta":"{\"city\":"}));
+        let mut last = json!({"type":kind,"response":{"id":"a","model":"m",
+            "incomplete_details":{"reason":"max_output_tokens"}}});
+        if let Some(status) = status {
+            last["response"]["status"] = json!(status);
+        }
+        events.push(last);
+        frames(&[events])
+    };
+    for client in [CHAT, MESSAGES, GEMINI] {
+        let convert = |kind, status| {
+            let (out, end) = run(pair(client, RESPONSES), &events(kind, status), usize::MAX);
+            assert_eq!(end.outcome.source, SourceOutcome::Completed);
+            assert!(end.error.is_none());
+            String::from_utf8(out).unwrap()
+        };
+        let expected = convert("response.incomplete", Some("incomplete"));
+        for status in [Some("incomplete"), None] {
+            assert_eq!(convert("response.done", status), expected, "{client:?}");
+        }
+    }
+}
+
 /// `Read` arguments are held back to repair one known mistake. That must not
 /// hide input that cannot be repaired.
 #[test]

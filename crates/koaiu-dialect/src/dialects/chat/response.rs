@@ -2,8 +2,8 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     DialectError, Result,
-    dialects::responses,
     ir::{IrStopReason, IrUsage, RestoredResponsesTool, ReturnContext},
+    usage::{Counter, Readings},
 };
 
 /// Normalize Chat-compatible providers before either response path projects a terminal.
@@ -53,90 +53,22 @@ pub(super) fn validate_arguments(
     Ok(())
 }
 
-#[derive(Debug, Default)]
-pub(super) struct ChatUsage {
-    input: Option<u64>,
-    output: Option<u64>,
-    total: Option<u64>,
-    cached: Option<u64>,
-    written: Option<u64>,
-    invalid_written: bool,
-    reasoning: Option<u64>,
-    audio_in: Option<u64>,
-    audio_out: Option<u64>,
-    writes: Option<koaiu_protocol::CacheWriteTiers>,
-}
-
-impl ChatUsage {
-    pub(super) fn observe(&mut self, usage: &Value) {
-        let counter = |path: &str| usage.pointer(path).and_then(Value::as_u64);
-        let input = counter("/prompt_tokens");
-        let output = counter("/completion_tokens");
-        if input.is_some() || output.is_some() {
-            self.total = None;
-        }
-        self.input = input.or(self.input);
-        self.output = output.or(self.output);
-        self.total = counter("/total_tokens").or(self.total);
-        self.cached = counter("/prompt_tokens_details/cached_tokens")
-            .or_else(|| counter("/prompt_cache_hit_tokens"))
-            .or(self.cached);
-        self.audio_in = counter("/prompt_tokens_details/audio_tokens").or(self.audio_in);
-        self.audio_out = counter("/completion_tokens_details/audio_tokens").or(self.audio_out);
-        if let Some(count) = usage
-            .pointer("/prompt_tokens_details/cache_write_tokens")
-            .or_else(|| usage.pointer("/prompt_tokens_details/cache_creation_tokens"))
-        {
-            self.written = count.as_u64();
-            self.invalid_written = self.written.is_none();
-        }
-        self.reasoning = counter("/completion_tokens_details/reasoning_tokens").or(self.reasoning);
-        if let Some(details) = usage.pointer("/prompt_tokens_details/cache_write_tokens_details") {
-            responses::observe_cache_write_tiers(self.writes.get_or_insert_default(), details);
-        }
-    }
-
-    pub(super) fn into_ir(mut self) -> Option<IrUsage> {
-        let (input_tokens, output_tokens) = self.input.zip(self.output)?;
-        if let Some(writes) = self.writes.as_mut() {
-            writes.reported_total = self.written;
-            writes.invalid_total = self.invalid_written;
-        } else if self.invalid_written {
-            self.writes = Some(koaiu_protocol::CacheWriteTiers {
-                reported_total: None,
-                invalid_total: true,
-                ..koaiu_protocol::CacheWriteTiers::default()
-            });
-        }
-        let cache_creation_tokens = (!self.invalid_written)
-            .then(|| {
-                self.written.or_else(|| {
-                    self.writes
-                        .and_then(koaiu_protocol::CacheWriteTiers::lifetime_total)
-                })
-            })
-            .flatten();
-        Some(IrUsage {
-            input_tokens,
-            output_tokens,
-            total_tokens: self
-                .total
-                .or_else(|| input_tokens.checked_add(output_tokens)),
-            cache_read_tokens: self.cached.map(|c| c.min(input_tokens)),
-            cache_creation_tokens,
-            cache_creation_5m_tokens: 0,
-            cache_creation_1h_tokens: 0,
-            cache_write_tiers: self.writes,
-            reasoning_tokens: self.reasoning,
-            input_image_tokens: None,
-            output_image_tokens: None,
-            audio_input_tokens: self.audio_in,
-            audio_output_tokens: self.audio_out,
-            tool_use_prompt_tokens: None,
-            web_search_requests: None,
-            web_fetch_requests: None,
-        })
-    }
+/// The counts of a Chat reply for a conversion, which has no image counts.
+pub(super) fn chat_usage(counts: &Readings) -> Option<IrUsage> {
+    let usage = counts.to_ir()?;
+    let total = usage.input_tokens.checked_add(usage.output_tokens);
+    Some(IrUsage {
+        total_tokens: counts.number(Counter::Total).or(total),
+        cache_read_tokens: usage.cache_read_tokens.map(|n| n.min(usage.input_tokens)),
+        cache_write_tiers: usage.cache_write_tiers.filter(|writes| {
+            writes.invalid_total
+                || writes.ttl_30m_tokens.is_some()
+                || writes.ttl_12h_tokens.is_some()
+        }),
+        input_image_tokens: None,
+        output_image_tokens: None,
+        ..usage
+    })
 }
 
 /// Project a Chat choice's failure into a bounded Responses error object.

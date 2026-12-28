@@ -38,6 +38,8 @@ The package `protocol-checks` tests the public API and nothing else. All data is
 | [translation.rs](protocol-checks/translation.rs) | Reported omissions, the required model, stream outcomes and errors for each pair |
 | [replay.rs](protocol-checks/replay.rs), [signed_ids.rs](protocol-checks/signed_ids.rs) | What a host checks in the history |
 | [terminal.rs](protocol-checks/terminal.rs) | How failures and ends of replies are read |
+| [usage.rs](protocol-checks/usage.rs) | Token counts of native replies, and what makes them doubtful |
+| [history.rs](protocol-checks/history.rs) | Responses conversations that continue without a stored response |
 | [behavior.rs](protocol-checks/behavior.rs) | Interleaved tools, asynchronous streams, dialect names and token counts |
 | [models.rs](protocol-checks/models.rs) | Model lookups, one model at several services, similar names, and the facts a host passes to a conversion |
 

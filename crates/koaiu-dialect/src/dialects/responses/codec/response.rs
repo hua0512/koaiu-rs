@@ -18,6 +18,7 @@ use crate::{
     },
     tools::arguments::{INCOMPLETE, is_unfinished},
     translate::ResponseTranslator,
+    usage::{self, CacheWriteTiers, Readings},
 };
 
 use super::{custom_arguments, string_extra, summary_text};
@@ -30,10 +31,10 @@ pub(crate) fn decode_response(
     let statusless_request_error = is_statusless_request_error(&value);
     let terminal =
         classify_responses_terminal(&value).filter(|t| t.kind != ResponsesTerminalKind::Incomplete);
-    // Check presence before deserializing the response, whose counts default to zero.
-    let mut tokens = responses::ReportedTokens::default();
+    // Read the counts here, because the typed response turns missing ones into zero.
+    let mut counts = Readings::default();
     if let Some(usage) = value.get("usage") {
-        tokens.observe(usage);
+        counts.observe(usage::RESPONSES, usage);
     }
     let resp: responses::Response = serde_json::from_value(value)
         .map_err(|_| DialectError::UnexpectedShape("responses response"))?;
@@ -309,10 +310,18 @@ pub(crate) fn decode_response(
         raw_error: resp.extra.get("error").cloned(),
     });
 
-    let usage = resp
-        .usage
-        .filter(|_| tokens.complete().is_some())
-        .map(decode_responses_usage);
+    let usage = counts.to_ir().map(|usage| {
+        // The sum is a count of its own, so the lifetimes do not repeat it.
+        let lifetimes = usage.cache_write_tiers.map(|writes| CacheWriteTiers {
+            ttl_30m_tokens: writes.ttl_30m_tokens,
+            ttl_12h_tokens: writes.ttl_12h_tokens,
+            ..CacheWriteTiers::default()
+        });
+        IrUsage {
+            cache_write_tiers: lifetimes.filter(|writes| *writes != CacheWriteTiers::default()),
+            ..usage
+        }
+    });
 
     Ok(IrResponse {
         id: resp.id,
@@ -325,79 +334,6 @@ pub(crate) fn decode_response(
         service_tier,
         error,
     })
-}
-
-fn decode_responses_usage(usage: responses::Usage) -> IrUsage {
-    let cache_read_tokens = usage
-        .input_tokens_details
-        .as_ref()
-        .and_then(|d| d.get("cached_tokens"))
-        .and_then(Value::as_u64);
-    let cache_creation_tokens = usage.cache_write_tokens();
-    let cache_creation_5m_tokens = usage
-        .cache_creation
-        .as_ref()
-        .and_then(|c| c.get("ephemeral_5m_input_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let cache_creation_1h_tokens = usage
-        .cache_creation
-        .as_ref()
-        .and_then(|c| c.get("ephemeral_1h_input_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let cache_write_tiers = usage
-        .input_tokens_details
-        .as_ref()
-        .and_then(|d| d.get("cache_write_tokens_details"))
-        .map(|raw| {
-            let mut writes = koaiu_protocol::CacheWriteTiers::default();
-            responses::observe_cache_write_tiers(&mut writes, raw);
-            writes
-        });
-    let reasoning_tokens = usage
-        .output_tokens_details
-        .as_ref()
-        .and_then(|d| d.get("reasoning_tokens"))
-        .and_then(Value::as_u64);
-    let input_image_tokens = usage
-        .input_tokens_details
-        .as_ref()
-        .and_then(|d| d.get("image_tokens"))
-        .and_then(Value::as_u64);
-    let output_image_tokens = usage
-        .output_tokens_details
-        .as_ref()
-        .and_then(|d| d.get("image_tokens"))
-        .and_then(Value::as_u64);
-    let audio_input_tokens = usage
-        .input_tokens_details
-        .as_ref()
-        .and_then(|d| d.get("audio_tokens"))
-        .and_then(Value::as_u64);
-    let audio_output_tokens = usage
-        .output_tokens_details
-        .as_ref()
-        .and_then(|d| d.get("audio_tokens"))
-        .and_then(Value::as_u64);
-    IrUsage {
-        input_tokens: usage.input_tokens,
-        output_tokens: usage.output_tokens,
-        total_tokens: None,
-        cache_read_tokens,
-        cache_creation_tokens,
-        cache_creation_5m_tokens,
-        cache_creation_1h_tokens,
-        cache_write_tiers,
-        reasoning_tokens,
-        input_image_tokens,
-        output_image_tokens,
-        audio_input_tokens,
-        audio_output_tokens,
-        tool_use_prompt_tokens: None,
-        web_search_requests: None,
-        web_fetch_requests: None,
-    }
 }
 
 /// The `web_search_call` item for a search of another provider.

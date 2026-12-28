@@ -323,6 +323,7 @@ pub struct TokenUsage {
     reasoning: Option<u64>,
     input_images: Option<u64>,
     cached_images: Option<u64>,
+    output_images: Option<u64>,
     writes: Option<CacheWriteTiers>,
 }
 
@@ -337,6 +338,7 @@ impl TokenUsage {
             reasoning: None,
             input_images: None,
             cached_images: None,
+            output_images: None,
             writes: None,
         })
     }
@@ -349,6 +351,12 @@ impl TokenUsage {
     pub fn with_input_images(mut self, uncached: Option<u64>, cached: Option<u64>) -> Self {
         self.input_images = uncached.map(|n| n.min(self.input.uncached()));
         self.cached_images = cached.map(|n| n.min(self.input.cache_read()));
+        self
+    }
+
+    /// Tokens of generated images, as a part of the output.
+    pub fn with_output_images(mut self, count: Option<u64>) -> Self {
+        self.output_images = count.map(|n| n.min(self.output));
         self
     }
 
@@ -378,14 +386,23 @@ impl TokenUsage {
         self.reasoning
     }
 
+    /// Tokens of images outside the cache buckets. This is never the number
+    /// of pictures, and neither are the other two image counts.
     #[must_use]
     pub const fn input_images(self) -> Option<u64> {
         self.input_images
     }
 
+    /// Tokens of images among the cache reads.
     #[must_use]
     pub const fn cached_images(self) -> Option<u64> {
         self.cached_images
+    }
+
+    /// Tokens of generated images.
+    #[must_use]
+    pub const fn output_images(self) -> Option<u64> {
+        self.output_images
     }
 
     #[must_use]

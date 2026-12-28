@@ -96,6 +96,22 @@ pub(crate) fn classify_responses_terminal(value: &Value) -> Option<ResponsesTerm
     })
 }
 
+/// Whether a whole reply or its last event stopped early. Some services send
+/// `response.done` with the reason for that but without a status.
+#[must_use]
+pub(crate) fn is_cut_short(value: &Value) -> bool {
+    let kind = value.get("type").and_then(Value::as_str);
+    let response = value.get("response").unwrap_or(value);
+    let text = |path| response.pointer(path).and_then(Value::as_str);
+    match (kind, text("/status")) {
+        (Some("response.incomplete"), _) | (_, Some("incomplete")) => true,
+        (Some("response.completed" | "response.done"), None) => {
+            text("/incomplete_details/reason").is_some_and(|reason| !reason.trim().is_empty())
+        }
+        _ => false,
+    }
+}
+
 /// Classifies accepted completions that produced no usable output or a refusal.
 /// `emitted_output` covers output already delivered before the terminal object.
 #[must_use]
@@ -109,7 +125,7 @@ pub(crate) fn classify_responses_completion(
             value.get("type").and_then(Value::as_str),
             Some("response.completed" | "response.done")
         ) && response.get("status").is_none_or(Value::is_null));
-    if !completed {
+    if !completed || is_cut_short(value) {
         return None;
     }
     match ResponsesOutput::read(response) {

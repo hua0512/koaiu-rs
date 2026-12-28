@@ -129,6 +129,8 @@ Each answer names its source: the vendor's documentation, or an entry of models.
 | Forward a stream and handle each way it can end | [host.rs](crates/koaiu-dialect/examples/host.rs) |
 | Answer with JSON when the upstream streams, or the other way round | [bridge.rs](crates/koaiu-dialect/examples/bridge.rs) |
 | Check signatures in the history before you try another account | [attempts.rs](crates/koaiu-dialect/examples/attempts.rs) |
+| Count the tokens of a reply without converting it | [usage.rs](crates/koaiu-dialect/examples/usage.rs) |
+| Continue Responses conversations that the upstream does not store | [history.rs](crates/koaiu-dialect/examples/history.rs) |
 | Use asynchronous streams | [stream.rs](crates/koaiu-dialect/examples/stream.rs) |
 | Change these libraries | [CONTRIBUTING.md](CONTRIBUTING.md) |
 

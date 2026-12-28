@@ -4,6 +4,7 @@
 use serde_json::Value;
 
 pub(crate) mod codec;
+mod history;
 pub(crate) mod normalizer;
 mod reasoning_update;
 pub(crate) mod stream;
@@ -11,6 +12,7 @@ pub mod terminal;
 pub(crate) mod tool_search;
 mod types;
 
+pub use history::{HistoryError, ResponsesHistory};
 pub use reasoning_update::{
     EffortEdits, InvalidResponsesReasoningUpdate, ResponsesReasoningUpdate,
     deserialize_input_update, set_fixed_effort,
@@ -25,30 +27,6 @@ pub use types::{
     agent_message_text, analyze_tool_output_continuation, is_named_standalone_input,
     lower_standalone_inputs_for_translation, observe_cache_write_tiers,
 };
-
-/// Preserve missing counters across partial events. An explicit zero is a reading.
-#[derive(Debug, Default)]
-struct ReportedTokens {
-    input: Option<u64>,
-    output: Option<u64>,
-}
-
-impl ReportedTokens {
-    fn observe(&mut self, usage: &Value) {
-        self.input = usage
-            .get("input_tokens")
-            .and_then(Value::as_u64)
-            .or(self.input);
-        self.output = usage
-            .get("output_tokens")
-            .and_then(Value::as_u64)
-            .or(self.output);
-    }
-
-    fn complete(&self) -> Option<(u64, u64)> {
-        self.input.zip(self.output)
-    }
-}
 
 /// Returns whether a Responses `custom_tool_call` item represents an xAI
 /// server-side search invocation (`xs_` for X search, `as_` for web/agent

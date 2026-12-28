@@ -23,7 +23,7 @@ Both enums are `#[non_exhaustive]`. Include a wildcard arm when matching them.
 
 ## Counting tokens
 
-Use `InputTokens::from_inclusive` when the input total already includes cache reads and writes. It limits reads first and writes to what remains. Use `InputTokens::from_buckets` for disjoint counts. That constructor and `TokenUsage::new` reject integer overflow. Reasoning and image counts are subsets. Adding them to the total would double count them.
+Use `InputTokens::from_inclusive` when the input total already includes cache reads and writes. It limits reads first and writes to what remains. Use `InputTokens::from_buckets` for disjoint counts. That constructor and `TokenUsage::new` reject integer overflow. Reasoning and image counts are subsets. Adding them to the total would double count them. All of them are tokens. An image count is never the number of pictures.
 
 See the [counts example](examples/counts.rs) for a complete calculation. Run it with `cargo run --example counts` from this package.
 

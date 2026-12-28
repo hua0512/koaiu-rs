@@ -486,21 +486,6 @@ pub fn observe_cache_write_tiers(writes: &mut koaiu_protocol::CacheWriteTiers, d
     }
 }
 
-impl Usage {
-    #[must_use]
-    pub(crate) fn cache_write_tokens(&self) -> Option<u64> {
-        let details = self.input_tokens_details.as_ref();
-        if let Some(count) = details.and_then(|value| value.get("cache_write_tokens")) {
-            return count.as_u64();
-        }
-        self.cache_creation_input_tokens.or_else(|| {
-            let mut writes = koaiu_protocol::CacheWriteTiers::default();
-            observe_cache_write_tiers(&mut writes, details?.get("cache_write_tokens_details")?);
-            writes.lifetime_total()
-        })
-    }
-}
-
 /// Inline context observed across all tool outputs in one Responses request.
 /// Named standalone inputs do not require a tool call.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -597,7 +582,7 @@ pub fn analyze_tool_output_continuation(value: &Value) -> ToolOutputContinuation
     result
 }
 
-fn is_tool_call_context_item_type(item_type: &str) -> bool {
+pub(super) fn is_tool_call_context_item_type(item_type: &str) -> bool {
     matches!(
         item_type,
         "tool_call"

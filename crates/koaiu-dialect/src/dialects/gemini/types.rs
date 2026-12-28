@@ -541,16 +541,15 @@ impl UsageCounters {
     #[must_use]
     pub fn from_metadata(usage: &Value) -> Option<Self> {
         Self::read(usage, |native, alias| {
-            let count = |v: &Value| v.as_u64().filter(|count| *count <= i32::MAX as u64);
             // Reject invalid aliases even if the native field takes precedence.
             if let Some(alias) = alias
                 && native.is_some()
             {
-                count(alias)?;
+                Self::count(alias)?;
             }
             match native.or(alias) {
                 None => Some(None),
-                Some(value) => count(value).map(Some),
+                Some(value) => Self::count(value).map(Some),
             }
         })
     }
@@ -567,15 +566,34 @@ impl UsageCounters {
         usage: &Value,
         parse: impl Fn(Option<&Value>, Option<&Value>) -> Option<Option<u64>>,
     ) -> Option<Self> {
-        let count = |camel: &str, snake: &str| parse(usage.get(camel), usage.get(snake));
+        let fields = Self::fields(usage).map(|(native, alias)| parse(native, alias));
+        let [prompt, cached, candidates, thoughts, tool_use_prompt, total] = fields;
         Some(Self {
-            prompt: count("promptTokenCount", "prompt_token_count")?,
-            cached: count("cachedContentTokenCount", "cached_content_token_count")?,
-            candidates: count("candidatesTokenCount", "candidates_token_count")?,
-            thoughts: count("thoughtsTokenCount", "thoughts_token_count")?,
-            tool_use_prompt: count("toolUsePromptTokenCount", "tool_use_prompt_token_count")?,
-            total: count("totalTokenCount", "total_token_count")?,
+            prompt: prompt?,
+            cached: cached?,
+            candidates: candidates?,
+            thoughts: thoughts?,
+            tool_use_prompt: tool_use_prompt?,
+            total: total?,
         })
+    }
+
+    /// The native field and the alias of each counter, in the order of `Self`.
+    pub(crate) fn fields(usage: &Value) -> [(Option<&Value>, Option<&Value>); 6] {
+        [
+            ("promptTokenCount", "prompt_token_count"),
+            ("cachedContentTokenCount", "cached_content_token_count"),
+            ("candidatesTokenCount", "candidates_token_count"),
+            ("thoughtsTokenCount", "thoughts_token_count"),
+            ("toolUsePromptTokenCount", "tool_use_prompt_token_count"),
+            ("totalTokenCount", "total_token_count"),
+        ]
+        .map(|(native, alias)| (usage.get(native), usage.get(alias)))
+    }
+
+    /// Google counts are nonnegative int32 values.
+    pub(crate) fn count(value: &Value) -> Option<u64> {
+        value.as_u64().filter(|count| *count <= i32::MAX as u64)
     }
 
     /// Whether a prompt, candidate, thought or tool prompt count is present,

@@ -5,10 +5,7 @@ use serde_json::{Map, Value, json};
 use crate::{
     Dialect, Result,
     dialects::{
-        chat::{
-            chat_choice_error,
-            response::{self, ChatUsage},
-        },
+        chat::{chat_choice_error, response},
         responses,
     },
     ir::{
@@ -18,6 +15,7 @@ use crate::{
     },
     tools::arguments::{INCOMPLETE, is_unfinished},
     translate::ResponseTranslator,
+    usage::{self, Readings},
 };
 
 use super::{
@@ -241,9 +239,9 @@ pub(crate) fn decode_response(mut resp: Value, reply: &ResponseTranslator) -> Re
             .any(|o| matches!(o, IrOutputItem::ToolCall(_))),
     );
     let usage = resp.get("usage").and_then(|value| {
-        let mut usage = ChatUsage::default();
-        usage.observe(value);
-        usage.into_ir()
+        let mut counts = Readings::default();
+        counts.observe(usage::CHAT, value);
+        response::chat_usage(&counts)
     });
     let service_tier = resp
         .get("service_tier")

@@ -31,6 +31,10 @@ name = "behavior"
 path = "behavior.rs"
 
 [[test]]
+name = "history"
+path = "history.rs"
+
+[[test]]
 name = "matrix"
 path = "matrix.rs"
 
@@ -53,6 +57,10 @@ path = "terminal.rs"
 [[test]]
 name = "translation"
 path = "translation.rs"
+
+[[test]]
+name = "usage"
+path = "usage.rs"
 
 [[bench]]
 name = "conversion"

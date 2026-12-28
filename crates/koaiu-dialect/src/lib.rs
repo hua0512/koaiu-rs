@@ -58,6 +58,11 @@
 //! tool schemas and opaque replay material. See [`RequestOptions`] and
 //! [`ResponseOptions`] for explicit opt-ins. [`decisions`] handles structured Decisions separately.
 //!
+//! Two parts work on native replies without a conversion. [`usage`] reads
+//! token counts, and
+//! [`ResponsesHistory`](dialects::responses::ResponsesHistory) continues a
+//! Responses conversation that the upstream did not store.
+//!
 //! Input, output, replay material and signatures can be sensitive. The
 //! translation errors and their diagnostics omit payloads. Treat the
 //! original transport error as sensitive even if its wrapper is safe to log.
@@ -88,6 +93,7 @@ pub mod sse;
 pub mod terminal;
 pub mod tools;
 pub mod translate;
+pub mod usage;
 pub mod web_search;
 
 pub use error::{DialectError, Result};

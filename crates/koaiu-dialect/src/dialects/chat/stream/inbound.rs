@@ -12,7 +12,7 @@ use crate::{
         chat::{
             ThinkTagSplitter, chat_choice_error,
             codec::{chat_reasoning_text, non_empty_arguments, normalize_chat_annotation},
-            response::{self, ChatUsage},
+            response,
         },
         responses,
     },
@@ -26,6 +26,7 @@ use crate::{
     sse::SseEvent,
     tools::arguments::is_unfinished,
     translate::MAX_SSE_EVENT_BYTES,
+    usage::{self, Readings},
 };
 
 use super::MAX_CHAT_STREAM_SLOTS;
@@ -84,7 +85,7 @@ pub(crate) struct ChatStreamIn {
     finish_reason: Option<IrStopReason>,
     source_done: bool,
     error: Option<Value>,
-    usage: Option<ChatUsage>,
+    usage: Readings,
     service_tier: Option<String>,
     reasoning_details: crate::reasoning::ReasoningAssembler,
 }
@@ -113,7 +114,7 @@ impl ChatStreamIn {
             finish_reason: None,
             source_done: false,
             error: None,
-            usage: None,
+            usage: Readings::default(),
             service_tier: None,
             reasoning_details: crate::reasoning::ReasoningAssembler::default(),
         }
@@ -131,7 +132,7 @@ impl ChatStreamIn {
             self.error.get_or_insert(error);
         }
         if let Some(usage) = event.data.get("usage").filter(|u| !u.is_null()) {
-            self.usage.get_or_insert_default().observe(usage);
+            self.usage.observe(usage::CHAT, usage);
         }
         let mut tier_update = None;
         if let Some(tier) = event
@@ -412,7 +413,7 @@ impl ChatStreamIn {
             });
         }
 
-        if let Some(usage) = self.usage.take().and_then(ChatUsage::into_ir) {
+        if let Some(usage) = response::chat_usage(&self.usage) {
             out.push(IrStreamEvent::Usage(usage));
         }
 

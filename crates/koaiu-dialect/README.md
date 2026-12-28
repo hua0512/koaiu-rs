@@ -57,7 +57,7 @@ Set the upstream's mode with `RequestOptions::with_streaming`. Then use one of t
 
 `ReplyError` separates a provider failure, which has a status and an error body for the client, from a reply that ended early, a limit that was exceeded and content that cannot be converted. A stop for a token limit or a content filter is a complete reply with that stop reason. The limits are required because no default fits every host. `reply_bytes` counts retained content. The JSON body can be larger by its syntax and escapes.
 
-Both work for same-format pairs too, where they keep fields that this crate does not know. `sse_from_json` cannot recover the original timing, so each piece of content arrives in one delta. `collect` leaves out usage that the provider did not report. A cross-format Messages stream always reports counts, with zero for unknown ones, so take usage for accounting from the upstream body.
+Both work for same-format pairs too, where they keep fields that this crate does not know. `sse_from_json` cannot recover the original timing, so each piece of content arrives in one delta. `collect` leaves out usage that the provider did not report. A cross-format Messages stream always reports counts, with zero for unknown ones, so [measure the upstream reply](#counting-tokens) for accounting.
 
 Each response consumes one handler. Start a new attempt from the original bytes, not from a parsed copy. Copying a parsed body usually costs more than decoding it again, and nothing has to stay in memory while you wait for the first upstream. The caller must associate the correct transport with each handler.
 
@@ -109,7 +109,55 @@ let options = RequestOptions::default()
 
 `terminal::Terminal::read(upstream, &value)` reads one native event or whole reply that you already parsed. It returns the end as completed, incomplete with its reason, or failed, and `None` if the reply has not ended. Neither type says whether to retry.
 
-See the [round trip and typed failure](examples/round_trip.rs), [host with a failing upstream](examples/host.rs), [bridge between SSE and JSON](examples/bridge.rs), [two accounts with their own history](examples/attempts.rs) and [asynchronous stream](examples/stream.rs) examples. A [whole small gateway](https://github.com/hua0512/koaiu-rs/blob/main/standalone/src/main.rs) uses them together.
+### Counting tokens
+
+`usage::Usage` reads the counts of a native reply. It takes values that you already parsed, keeps only numbers and needs no conversion.
+
+```rust
+use koaiu_dialect::{Dialect, usage::{Counter, Usage}};
+use serde_json::json;
+
+let upstream = Dialect::OpenAiChatCompletions;
+// Pass each event of a stream. For a whole reply, use `Usage::read`.
+let mut usage = Usage::new(upstream);
+usage.observe(&json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}));
+usage.observe(&json!({"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":7,
+    "prompt_tokens_details":{"cached_tokens":64}}}));
+
+assert!(usage.is_final());
+let tokens = usage.tokens().unwrap();
+assert_eq!((tokens.input().uncached(), tokens.input().cache_read()), (36, 64));
+// Not reported is not zero.
+assert_eq!(usage.count(Counter::Reasoning).reported(), None);
+```
+
+| Question | Call |
+| --- | --- |
+| What did the provider report? | `count(counter)` is `Missing`, `Reported` or `Invalid`. `null` is missing. |
+| Do the counts cover the whole reply? | `is_final()`. It is false for a stream that broke off and for the placeholder at the start of a Messages stream. |
+| How many tokens are that? | `tokens()` puts each token in one bucket, or fails with the counter that is missing, invalid or contradicts the others. |
+
+A counter means the same for every format. `Input` includes both cache buckets and `Output` includes reasoning. All image counts are tokens and never the number of pictures. Later reports replace earlier ones and keep what they do not mention. A new input or output count without a total makes the old total void.
+
+`tokens()` treats a cache count that is missing as no use of the cache. It leaves out audio and the cache lifetimes of Messages, which only `count` has. If a service counts reasoning next to the output, its total contradicts the sum. Then decide by the counts what that service means. A reply that failed can have final counts, and final counts do not say that a reply is good.
+
+### Continuing a Responses conversation
+
+A client can send `previous_response_id` and only the new input. If the upstream does not store responses, `ResponsesHistory` supplies the rest.
+
+| Step | Call |
+| --- | --- |
+| Record a finished turn | `ResponsesHistory::record(&request, &reply)` with the request that was sent, and a whole reply or the last event of a stream |
+| Store it | `response_id()` and `items()`, or `into_parts()` and later `from_parts(id, items)` |
+| Continue | `history.apply(&mut next)`. The IDs must match. On an error `next` is unchanged. |
+| Check the tool results | `analyze_tool_output_continuation(&next).validate_inline()` |
+| Check encrypted items if another account can get them | `RequestReplay`, as [above](#checking-the-history) |
+
+Items are copied as they are, in their order. Instructions, tools and all other controls are those of the next request. Settings inside the input, such as `additional_tools` and `configuration_update`, are items and stay in the history, so a client that sends its `additional_tools` again has them twice. Failed and unfinished replies are refused. A reply that was cut short loses the calls that it did not finish.
+
+`apply` uses the history up and moves its items. Clone it if several requests can continue the same response. Who may continue a response, and for how long, is up to you.
+
+See the [round trip and typed failure](examples/round_trip.rs), [host with a failing upstream](examples/host.rs), [bridge between SSE and JSON](examples/bridge.rs), [two accounts with their own history](examples/attempts.rs), [ledger](examples/usage.rs), [conversation without stored responses](examples/history.rs) and [asynchronous stream](examples/stream.rs) examples. A [whole small gateway](https://github.com/hua0512/koaiu-rs/blob/main/standalone/src/main.rs) uses them together.
 
 ## Text conversion
 
