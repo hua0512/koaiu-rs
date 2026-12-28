@@ -19,7 +19,7 @@ use crate::{
         },
     },
     ir::{
-        CallIds, IrAnnotation, IrCallSignature, IrReasoningReplay, IrStopReason, ReturnContext,
+        IrAnnotation, IrCallSignature, IrReasoningReplay, IrStopReason, ReturnContext,
         stream::{FastDeltaFacts, IrStreamEvent, NonNullU64, OutboundStream, Presence, SingleItem},
     },
     sse::SseEvent,
@@ -67,7 +67,6 @@ struct ClosedTextSlot {
 pub(crate) struct GeminiStreamIn {
     target: Dialect,
     return_context: ReturnContext,
-    call_ids: CallIds,
     projection: crate::translate::ReplayProjection,
     created_sent: bool,
     terminal_sent: bool,
@@ -101,7 +100,6 @@ impl GeminiStreamIn {
         Self {
             projection,
             target,
-            call_ids: return_context.reply_call_ids(),
             return_context,
             created_sent: false,
             terminal_sent: false,
@@ -676,7 +674,6 @@ impl GeminiStreamIn {
         let mut out = self.close_open_item();
         self.has_usable_output = true;
         let slot = self.alloc_slot();
-        let call_id = self.call_ids.assign(call.id)?;
         let name = if call.name.is_empty() {
             "tool".to_owned()
         } else {
@@ -695,7 +692,7 @@ impl GeminiStreamIn {
             .map(IrCallSignature::Gemini);
         out.push(IrStreamEvent::ToolCallStart {
             slot,
-            call_id,
+            call_id: call.id,
             name,
             thought_signature: sig,
         });
@@ -720,11 +717,10 @@ impl GeminiStreamIn {
             return Ok(Vec::new());
         }
         let slot = self.alloc_slot();
-        let call_id = self.call_ids.assign(partial.id)?;
         Ok(vec![
             IrStreamEvent::ToolCallStart {
                 slot,
-                call_id,
+                call_id: partial.id,
                 name: partial.name,
                 thought_signature: partial.thought_signature.map(IrCallSignature::Gemini),
             },

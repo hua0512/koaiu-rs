@@ -7,8 +7,8 @@ mod wire;
 
 use bytes::Bytes;
 use koaiu_dialect::{
-    Dialect, DialectError, DialectPair,
-    translate::{SourceOutcome, StreamOutcome},
+    Dialect, DialectError, DialectPair, FailureKind, ReplyError, SourceOutcome,
+    translate::StreamOutcome,
 };
 use serde_json::{Value, json};
 use wire::*;
@@ -388,7 +388,10 @@ fn malformed_arguments_of_a_finished_call_are_not_repaired() {
         if let Ok(out) = &converted {
             assert!(std::str::from_utf8(out).unwrap().contains(&quoted));
         }
-        let error = converted.as_ref().err().map(kind_and_text);
+        let error = converted.as_ref().err().map(|error| match error {
+            ReplyError::Conversion(error) => kind_and_text(error),
+            other => panic!("{context}: {other:?}"),
+        });
         let kind = error.as_ref().map(|(kind, _)| *kind);
         assert_eq!(kind, (!accepted).then_some(rejected), "{context}");
 
@@ -438,16 +441,15 @@ fn whole_replies_that_failed_stay_failed() {
     ];
     for (upstream, body) in failures {
         for client in TEXT.into_iter().filter(|client| *client != upstream) {
-            let out = handler(DialectPair { client, upstream })
-                .json_value(body.clone())
-                .unwrap();
-            // GenerateContent names this failure in the finish reason.
-            if out["candidates"][0]["finishReason"] == "MALFORMED_FUNCTION_CALL" {
-                continue;
-            }
-            let seen = read_whole(client, &out);
-            assert_eq!(seen.stop, Stop::Failed, "{client:?} {out}");
-            assert_eq!(seen.usage, None);
+            let end = handler(DialectPair { client, upstream }).json_value(body.clone());
+            let Err(ReplyError::Failed { failure, body }) = end else {
+                panic!("{upstream:?} -> {client:?} hides a failure");
+            };
+            assert_eq!(failure.kind, FailureKind::Internal, "{upstream:?}");
+            assert_eq!(failure.http_status(), 500, "{upstream:?}");
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            let message = body["error"]["message"].as_str().unwrap();
+            assert!(!message.is_empty() && (upstream == GEMINI || message == "down"));
         }
     }
 }

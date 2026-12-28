@@ -1,5 +1,8 @@
 /.claude/
 /target/
+# Resolved anew each time, like a new application.
+/standalone/Cargo.lock
+/standalone/target/
 **/__pycache__/
 *.py[cod]
 /sample-output/

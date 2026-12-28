@@ -269,8 +269,24 @@ fn native_requests_stay_uninspected() {
         assert!(matches!(sent.body(), TranslatedRequestBody::Wire(b) if *b == opaque));
         assert!(sent.omissions().is_none());
     }
-    let empty = pair(CHAT, MESSAGES).request(&Bytes::new()).unwrap();
-    assert!(empty.body().is_empty() && empty.omissions().is_none());
+}
+
+#[test]
+fn an_empty_body_is_only_opaque_without_a_conversion() {
+    for pair in cross_pairs() {
+        let sent = pair.request_with_options(&Bytes::new(), &named());
+        assert!(
+            matches!(sent, Err(DialectError::InvalidJson(_))),
+            "{pair:?}"
+        );
+    }
+    for dialect in TEXT {
+        let (body, reply) = pair(dialect, dialect)
+            .request(&Bytes::new())
+            .unwrap()
+            .into_parts();
+        assert!(body.is_empty() && reply.json(body).unwrap().is_empty());
+    }
 }
 
 /// Stream frames that open a reply and deliver text, without a terminal.

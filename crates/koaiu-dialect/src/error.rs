@@ -13,19 +13,19 @@ pub enum DialectError {
     #[error(transparent)]
     SemanticLoss(#[from] crate::diagnostics::ConversionDiagnostic),
     /// At least one endpoint is outside the text conversion matrix.
-    #[error("unsupported dialect translation from {from:?} to {to:?}")]
+    #[error("no conversion from {from} to {to}")]
     UnsupportedPair {
         from: koaiu_protocol::Dialect,
         to: koaiu_protocol::Dialect,
     },
-    /// JSON syntax or a typed field in the indicated envelope is invalid.
-    #[error("dialect body is not valid JSON: {0}")]
+    /// JSON syntax or the type of a field in the named body is invalid.
+    #[error("{0}: invalid JSON, or a field that is missing or has the wrong type")]
     InvalidJson(&'static str),
 
     /// The body parsed as JSON but didn't have the shape the
     /// converter required (e.g. `input` was not an array, a message
     /// block was missing its `type`).
-    #[error("dialect body has unexpected shape: {0}")]
+    #[error("unexpected shape: {0}")]
     UnexpectedShape(&'static str),
 
     /// A function schema or its lowered argument envelope cannot preserve
@@ -38,7 +38,7 @@ pub enum DialectError {
     OutputSchema(&'static str),
 
     /// The selected dialect cannot execute a requested native server tool.
-    #[error("requested tool is not supported by {dialect:?}")]
+    #[error("a requested tool is not supported by {dialect}")]
     UnsupportedTool { dialect: koaiu_protocol::Dialect },
 
     /// Retained reasoning material or replay history exceeded a limit.

@@ -39,6 +39,8 @@ pub enum ReplyLimit {
     ReplyBytes,
     /// The output limit of [`ResponseTranslator::sse_from_json`].
     OutputBytes,
+    /// The 128 MiB of input that `ResponseTranslator::json_stream` accepts.
+    JsonBytes,
 }
 
 impl fmt::Display for ReplyLimit {
@@ -47,12 +49,14 @@ impl fmt::Display for ReplyLimit {
             Self::WireBytes => "SSE input",
             Self::ReplyBytes => "retained content",
             Self::OutputBytes => "SSE output",
+            Self::JsonBytes => "JSON input",
         })
     }
 }
 
 /// Why no complete reply could be produced. Nothing was delivered yet, so
-/// the caller can still answer with an error or try another request.
+/// the caller can still try another request, or turn this into a [`Failure`]
+/// and answer the client with it.
 #[derive(thiserror::Error)]
 #[non_exhaustive]
 pub enum ReplyError {

@@ -3,14 +3,14 @@
 //! cross-dialect tool call ID sanitizers.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry},
     sync::Arc,
 };
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use super::IrInputItem;
+use super::{IrInputItem, IrRole};
 use crate::error::{DialectError, Result};
 
 pub(crate) const CUSTOM_TOOL_INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"input":{"type":"string","description":"The raw input for this tool, passed through verbatim."}},"required":["input"]}"#;
@@ -101,15 +101,17 @@ pub(crate) struct ReturnContext {
     // Both halves of a streaming projection can read identities. Share
     // populated tables without allocating anything for requests without tools.
     tools: Option<Arc<ToolState>>,
-    /// Calls and results in the history. Only recorded for a Gemini upstream.
+    /// Calls and results in the history.
     call_ids: Option<Arc<HashSet<String>>>,
 }
 
-/// Gives the calls of one reply or history their IDs. Gemini can leave them
-/// out, but every other format needs them to tell calls apart.
+/// Gives the calls of one reply or history their IDs. Some upstreams leave
+/// them out or count from zero in every reply, and the legacy Chat field
+/// `function_call` has no place for one. Clients match results by these IDs.
 ///
-/// The names follow from the calls alone, in the order in which they start, so
-/// a stream and a whole reply agree.
+/// Decoders pass on what the upstream sent, or an empty ID. The names follow
+/// from the calls alone, in the order in which they start, so a stream and a
+/// whole reply agree.
 #[derive(Debug, Default)]
 pub(crate) struct CallIds {
     history: Option<Arc<HashSet<String>>>,
@@ -160,6 +162,87 @@ impl CallIds {
         let is_old = self.history.as_ref().is_some_and(|ids| ids.contains(id));
         !is_old && self.used.insert(id.to_owned())
     }
+}
+
+/// Give a call that repeats an earlier ID one of its own, together with its
+/// results. An encoder can then link by ID alone. Clients keep histories with
+/// such IDs, because some upstreams use the same ones in every reply.
+///
+/// A result belongs to the latest turn that waits for its ID. If that turn has
+/// two calls with this ID, nothing tells which one is meant. The error is the
+/// path of such a result.
+pub(crate) fn separate_repeated_calls(
+    items: &mut [IrInputItem],
+) -> std::result::Result<(), String> {
+    struct Repeated {
+        latest: String,
+        /// Calls without a result, each with its turn.
+        waiting: Vec<(usize, String)>,
+    }
+
+    let mut seen = HashSet::new();
+    let mut calls = items.iter().filter_map(|item| match item {
+        IrInputItem::ToolCall(call) if !call.call_id.is_empty() => Some(&call.call_id),
+        _ => None,
+    });
+    if calls.all(|id| seen.insert(id)) {
+        return Ok(());
+    }
+
+    let mut ids = CallIds::besides(history_call_ids(items).collect());
+    let mut calls = HashMap::<String, Repeated>::new();
+    let mut turn = 0;
+    let mut is_answering = false;
+    for item in items {
+        match item {
+            IrInputItem::ToolCall(call) if !call.call_id.is_empty() => {
+                if std::mem::take(&mut is_answering) {
+                    turn += 1;
+                }
+                match calls.entry(call.call_id.clone()) {
+                    Entry::Vacant(first) => {
+                        first.insert(Repeated {
+                            latest: call.call_id.clone(),
+                            waiting: vec![(turn, call.call_id.clone())],
+                        });
+                    }
+                    Entry::Occupied(mut earlier) => {
+                        call.call_id = ids.fresh();
+                        let earlier = earlier.get_mut();
+                        earlier.latest.clone_from(&call.call_id);
+                        earlier.waiting.push((turn, call.call_id.clone()));
+                    }
+                }
+            }
+            IrInputItem::ToolResult(result) => {
+                is_answering = true;
+                let Some(call) = calls.get_mut(&result.call_id) else {
+                    continue;
+                };
+                let answered = call.waiting.pop();
+                if let (Some((turn, _)), Some((other, _))) = (&answered, call.waiting.last())
+                    && turn == other
+                {
+                    return Err(result.source_path.clone());
+                }
+                result.call_id = answered.map_or_else(|| call.latest.clone(), |(_, id)| id);
+            }
+            IrInputItem::Message { role, .. } if *role != IrRole::Assistant => {
+                is_answering = true;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The IDs of all calls and results.
+fn history_call_ids(items: &[IrInputItem]) -> impl Iterator<Item = String> {
+    items.iter().filter_map(|item| match item {
+        IrInputItem::ToolCall(call) => Some(call.call_id.clone()),
+        IrInputItem::ToolResult(result) => Some(result.call_id.clone()),
+        _ => None,
+    })
 }
 
 #[derive(Clone, Default)]
@@ -403,13 +486,14 @@ impl ReturnContext {
 
     /// Remember the calls of a history, so that a reply does not repeat them.
     pub(crate) fn record_call_ids(&mut self, history: &[IrInputItem]) {
-        let ids = history.iter().filter_map(|item| match item {
-            IrInputItem::ToolCall(call) => Some(call.call_id.clone()),
-            IrInputItem::ToolResult(result) => Some(result.call_id.clone()),
-            _ => None,
-        });
-        let ids: HashSet<_> = ids.collect();
-        self.call_ids = (!ids.is_empty()).then(|| Arc::new(ids));
+        self.add_call_ids(history_call_ids(history));
+    }
+
+    pub(crate) fn add_call_ids(&mut self, ids: impl IntoIterator<Item = String>) {
+        let mut ids = ids.into_iter().peekable();
+        if ids.peek().is_some() {
+            Arc::make_mut(self.call_ids.get_or_insert_default()).extend(ids);
+        }
     }
 
     /// IDs for the calls of the reply.

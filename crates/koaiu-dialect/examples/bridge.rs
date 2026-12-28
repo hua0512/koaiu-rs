@@ -5,10 +5,7 @@
 use std::error::Error;
 
 use bytes::Bytes;
-use koaiu_dialect::{
-    Dialect, DialectPair, RequestOptions,
-    translate::{CollectLimits, ReplyError},
-};
+use koaiu_dialect::{CollectLimits, Dialect, DialectPair, Failure, ReplyError, RequestOptions};
 use serde_json::{Value, json};
 
 const PAIR: DialectPair = DialectPair {
@@ -21,14 +18,12 @@ type Answer = (u16, Bytes);
 
 fn answer(result: Result<Bytes, ReplyError>) -> Answer {
     // Nothing was sent yet, so every failure can still have its own status.
+    // Before this point the host can also decide on another attempt.
     match result {
         Ok(body) => (200, body),
-        Err(ReplyError::Failed { failure, body }) => (failure.http_status(), body),
-        // A cut connection, a limit or a reply that cannot be converted. The
-        // host decides which of them are worth another attempt.
         Err(error) => {
-            let body = json!({"error": {"type": "server_error", "message": error.to_string()}});
-            (502, Bytes::from(body.to_string()))
+            let failure = Failure::from(error);
+            (failure.http_status(), failure.to_body(PAIR.client))
         }
     }
 }

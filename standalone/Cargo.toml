@@ -1,0 +1,21 @@
+# A separate project that uses the libraries as an application would. It is
+# not a workspace member, so it resolves its own dependencies and features.
+# Outside this repository, replace each `path` by the `git` source in README.md.
+[package]
+name = "standalone"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+async = ["koaiu-dialect/async-stream", "dep:futures", "dep:tokio"]
+
+[dependencies]
+bytes = "1"
+futures = { version = "0.3", optional = true }
+koaiu-dialect = { path = "../crates/koaiu-dialect" }
+koaiu-models = { path = "../crates/koaiu-models" }
+serde_json = "1"
+tokio = { version = "1", default-features = false, features = ["rt", "time"], optional = true }

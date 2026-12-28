@@ -7,6 +7,8 @@ use crate::ir::IrUsage;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::dialects::null_as_default;
+
 /// An Anthropic Messages request body (`POST /v1/messages`).
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub(crate) struct Request {
@@ -25,7 +27,11 @@ pub(crate) struct Request {
     pub top_p: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_k: Option<i64>,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub tools: Vec<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<Value>,

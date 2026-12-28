@@ -1,3 +1,10 @@
 [workspace]
 resolver = "3"
 members = ["crates/koaiu-protocol", "crates/koaiu-models", "crates/koaiu-dialect", "protocol-checks"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.101.0"
+license = "MIT"
+repository = "https://github.com/hua0512/koaiu-rs"
+publish = false

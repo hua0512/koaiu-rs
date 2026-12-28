@@ -12,6 +12,14 @@
 //! assert_eq!(ReasoningEffort::from_request_str("unknown"), None);
 //! ```
 
+/// Compile the README and migration examples with the documentation tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+#[doc = include_str!("../MIGRATION.md")]
+struct Guides;
+
+use std::{fmt, str::FromStr};
+
 use serde::{Deserialize, Serialize};
 
 /// Maximum serialized size of opaque provider reasoning replay material per response.
@@ -30,16 +38,29 @@ pub const MAX_REPLAY_OPAQUE_REASONING_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_REPLAY_OPAQUE_REASONING_MATERIALS: usize = 4096;
 
 /// Wire-format dialect identifier.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+///
+/// [`Dialect::as_str`], `Display`, `FromStr` and Serde all use the same name,
+/// so a value from a configuration file or a log line can be read back.
+///
+/// ```
+/// use koaiu_protocol::Dialect;
+///
+/// let dialect: Dialect = "openai_responses".parse().unwrap();
+/// assert_eq!(dialect, Dialect::OpenAiResponses);
+/// assert_eq!(dialect.to_string(), "openai_responses");
+/// assert!("responses".parse::<Dialect>().is_err());
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Dialect {
     /// Anthropic Messages.
-    #[default]
     AnthropicMessages,
     /// OpenAI Responses, including Codex Responses.
+    #[serde(rename = "openai_responses")]
     OpenAiResponses,
     /// OpenAI Chat Completions.
+    #[serde(rename = "openai_chat_completions")]
     OpenAiChatCompletions,
     /// Google Generative Language `generateContent` / `streamGenerateContent`.
     GeminiGenerateContent,
@@ -47,7 +68,6 @@ pub enum Dialect {
     #[serde(rename = "openai_decisions")]
     OpenAiDecisions,
     /// System One structured Decisions API.
-    #[serde(rename = "system_one")]
     SystemOne,
     /// Native Seedance durable media task JSON.
     SeedanceTasks,
@@ -62,6 +82,22 @@ pub enum Dialect {
 }
 
 impl Dialect {
+    /// Every dialect, for reading names back.
+    const ALL: [Self; 11] = [
+        Self::AnthropicMessages,
+        Self::OpenAiResponses,
+        Self::OpenAiChatCompletions,
+        Self::GeminiGenerateContent,
+        Self::OpenAiDecisions,
+        Self::SystemOne,
+        Self::SeedanceTasks,
+        Self::AudioSpeech,
+        Self::AudioTranscription,
+        Self::AudioRealtime,
+        Self::WebSearch,
+    ];
+
+    /// The stable name of this dialect.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -80,9 +116,46 @@ impl Dialect {
     }
 }
 
+impl fmt::Display for Dialect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(self.as_str())
+    }
+}
+
+impl FromStr for Dialect {
+    type Err = UnknownDialect;
+
+    /// Read the exact name from [`Dialect::as_str`].
+    fn from_str(name: &str) -> Result<Self, UnknownDialect> {
+        let mut all = Self::ALL.into_iter();
+        all.find(|dialect| dialect.as_str() == name)
+            .ok_or(UnknownDialect(()))
+    }
+}
+
+/// The error for a name that is not a [`Dialect`]. Its message lists the
+/// known names and does not repeat the input.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UnknownDialect(());
+
+impl fmt::Display for UnknownDialect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("unknown dialect, expected one of ")?;
+        for (index, dialect) in Dialect::ALL.into_iter().enumerate() {
+            let separator = if index == 0 { "" } else { ", " };
+            write!(f, "{separator}{dialect}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for UnknownDialect {}
+
 /// Explicit reasoning effort accepted on supported generation requests.
+/// Providers add levels, so match with a wildcard.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ReasoningEffort {
     None,
     Minimal,

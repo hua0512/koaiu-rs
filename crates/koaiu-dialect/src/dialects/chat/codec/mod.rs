@@ -4,6 +4,7 @@ mod request_in;
 mod request_out;
 mod response;
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{DialectError, Result};
@@ -12,6 +13,35 @@ pub(crate) use request_in::{decode_request, unsupported_chat_control};
 pub(crate) use request_out::encode_request;
 pub(in crate::dialects::chat) use response::encode_chat_usage;
 pub(crate) use response::{decode_response, encode_response};
+
+/// The call IDs in an encoded request, without decoding anything else. Empty
+/// for a body that is not a Chat request.
+pub(crate) fn sent_call_ids(body: &[u8]) -> Vec<String> {
+    #[derive(Deserialize)]
+    struct Sent {
+        messages: Vec<Message>,
+    }
+    #[derive(Deserialize)]
+    struct Message {
+        #[serde(default)]
+        tool_calls: Option<Vec<Call>>,
+        #[serde(default)]
+        tool_call_id: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Call {
+        #[serde(default)]
+        id: Option<String>,
+    }
+    let messages =
+        serde_json::from_slice(body).map_or_else(|_| Vec::new(), |sent: Sent| sent.messages);
+    let ids = messages.into_iter().flat_map(|message| {
+        let calls = message.tool_calls.into_iter().flatten();
+        calls.filter_map(|call| call.id).chain(message.tool_call_id)
+    });
+    ids.collect()
+}
+
 /// Convert a flat IR/Responses `url_citation` annotation into Chat Completions'
 /// nested `{"type":"url_citation","url_citation":{...}}` wire shape.
 pub(in crate::dialects::chat) fn chat_wire_annotation(annotation: &Value) -> Value {

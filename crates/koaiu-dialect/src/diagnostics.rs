@@ -34,6 +34,19 @@ impl ConversionCode {
             Self::StreamTerminalMissing => "stream_terminal_missing",
         }
     }
+
+    pub(crate) const fn reason(self) -> &'static str {
+        match self {
+            Self::UnsupportedToolSelection => "the choice of tools has no equivalent",
+            Self::UnsupportedTool => "the tool has no equivalent",
+            Self::UnsupportedContent => "the content has no equivalent",
+            Self::UnsupportedControl => "the setting has no equivalent",
+            Self::UnresolvedHistory => "the history cannot be carried over",
+            Self::InvalidRequest => "the value is missing or invalid",
+            Self::UnsupportedProtocol => "the format takes no part in conversion",
+            Self::StreamTerminalMissing => "the reply does not say how it ended",
+        }
+    }
 }
 
 impl std::fmt::Display for ConversionCode {
@@ -44,7 +57,7 @@ impl std::fmt::Display for ConversionCode {
 
 /// Paths identify protocol fields and array indices, never request values.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, thiserror::Error)]
-#[error("{code} at {path}: cannot preserve the field converting {from:?} to {to:?}")]
+#[error("{path}: {} ({code}, {from} to {to})", .code.reason())]
 #[non_exhaustive]
 pub struct ConversionDiagnostic {
     pub code: ConversionCode,

@@ -171,7 +171,7 @@ pub(crate) fn decode_response(
                         .get("call_id")
                         .or_else(|| raw.get("id"))
                         .and_then(Value::as_str)
-                        .unwrap_or("call_custom")
+                        .unwrap_or_default()
                         .to_owned();
                     let name = raw
                         .get("name")
@@ -192,13 +192,35 @@ pub(crate) fn decode_response(
                     }));
                     continue;
                 }
+                // The known item requires a `call_id`.
+                if raw_type == Some("function_call") {
+                    has_tool_call = true;
+                    let text = |name: &str| raw.get(name).and_then(Value::as_str);
+                    let arguments = text("arguments").unwrap_or_default().to_owned();
+                    let status = text("status").map(str::to_owned).or_else(|| {
+                        (stops_early && is_unfinished(&arguments)).then(|| INCOMPLETE.to_owned())
+                    });
+                    outputs.push(IrOutputItem::ToolCall(IrOutputToolCall {
+                        item_id: text("id").map(str::to_owned),
+                        call_id: text("call_id")
+                            .or(text("id"))
+                            .unwrap_or_default()
+                            .to_owned(),
+                        name: text("name").unwrap_or_default().to_owned(),
+                        arguments,
+                        thought_signature: projection
+                            .tool_signature(raw.get("thought_signature"))?,
+                        status,
+                    }));
+                    continue;
+                }
                 if raw_type == Some("tool_search_call") {
                     has_tool_call = true;
                     let call_id = raw
                         .get("call_id")
                         .or_else(|| raw.get("id"))
                         .and_then(Value::as_str)
-                        .unwrap_or("call_tool_search")
+                        .unwrap_or_default()
                         .to_owned();
                     let arguments = raw
                         .get("arguments")

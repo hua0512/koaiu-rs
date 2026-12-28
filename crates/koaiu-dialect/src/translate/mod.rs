@@ -21,7 +21,10 @@ use crate::{
     diagnostics::{ConversionCode, ConversionDiagnostic, Omission},
     dialects,
     error::{DialectError, Result},
-    ir::{IrResponse, ReturnContext, controls::CarriesControl, validate},
+    ir::{
+        IrOutputItem, IrResponse, ReturnContext, controls::CarriesControl, separate_repeated_calls,
+        validate,
+    },
     terminal::{self, Failure},
 };
 
@@ -30,7 +33,7 @@ pub use crate::dialects::responses::normalizer::{
 };
 pub use crate::ir::{RequestOptions, facts::ModelFacts};
 #[cfg(feature = "async-stream")]
-pub use async_stream::DialectStreamError;
+pub use async_stream::{DialectStreamError, JsonStreamError, ReplyStream};
 use native_split::SseOutput;
 
 pub use collect::{CollectLimits, ReplyCollector, ReplyError, ReplyLimit};
@@ -194,15 +197,19 @@ pub struct DialectPair {
 impl DialectPair {
     /// Prepare a request with strict defaults. Does not borrow the body
     /// after returning. Unmodified native bytes share their original buffer.
-    pub fn request(self, body: &Bytes) -> Result<RequestTranslation> {
+    ///
+    /// Takes `&Bytes`, an owned `Value`, or a request whose history was
+    /// checked with [`RequestReplay`](crate::reasoning::RequestReplay).
+    ///
+    /// On an error nothing can be sent. Answer the client with
+    /// [`Failure::from_request_error`].
+    pub fn request<'a>(self, body: impl Into<RequestInput<'a>>) -> Result<RequestTranslation> {
         self.request_with_options(body, &RequestOptions::default())
     }
 
     /// Prepare a wire body and bind the reply to its exact conversion.
-    /// Retry by preparing the original request again.
-    ///
-    /// Takes `&Bytes`, an owned `Value`, or a request whose history was
-    /// checked with [`RequestReplay`](crate::reasoning::RequestReplay).
+    /// Retry by preparing the original request again. Takes the same input
+    /// as [`Self::request`].
     pub fn request_with_options<'a>(
         self,
         body: impl Into<RequestInput<'a>>,
@@ -250,14 +257,13 @@ impl DialectPair {
             options: ResponseOptions::default(),
             return_context: ReturnContext::new(options.reasoning_text_limit),
         };
-        let (body, facts) =
-            if from == to || matches!(&body, RequestInput::Wire(bytes) if bytes.is_empty()) {
-                (B::native(body)?, None)
-            } else {
-                let (body, facts) =
-                    translate_request(from, to, body, options, &mut reply.return_context)?;
-                (body, Some(facts))
-            };
+        let (body, facts) = if from == to {
+            (B::native(body)?, None)
+        } else {
+            let (body, facts) =
+                translate_request(from, to, body, options, &mut reply.return_context)?;
+            (body, Some(facts))
+        };
         Ok(RequestTranslation { body, reply, facts })
     }
 }
@@ -299,8 +305,9 @@ impl<B> RequestTranslation<B> {
     /// The model sent upstream, after applying any override. GenerateContent
     /// carries it in the URL, so take it from here for that upstream.
     ///
-    /// Returns `None` for a same-format or empty body. Those pass through
-    /// without being inspected and ignore the override.
+    /// Always known for a request that changed its format. Returns `None` for
+    /// a same-format body, which passes through without being inspected and
+    /// ignores the override.
     #[must_use]
     pub fn model(&self) -> Option<&str> {
         self.facts.as_ref().map(|facts| facts.model.as_str())
@@ -435,9 +442,10 @@ fn translate_request<B: RequestOutput>(
         Dialect::GeminiGenerateContent => dialects::gemini::codec::decode_request(body)?,
         _ => return Err(DialectError::UnsupportedPair { from, to }),
     };
-    if to == Dialect::GeminiGenerateContent {
-        return_context.record_call_ids(&ir.items);
-    }
+    separate_repeated_calls(&mut ir.items).map_err(|path| {
+        ConversionDiagnostic::rejected(from, to, path, ConversionCode::UnresolvedHistory)
+    })?;
+    return_context.record_call_ids(&ir.items);
     if let Some(model) = options
         .model_override
         .as_deref()
@@ -532,15 +540,6 @@ impl RequestInput<'_> {
         }
     }
 
-    pub(crate) fn response_value(self, kind: &'static str) -> Result<Value> {
-        match self {
-            Self::Wire(bytes) => {
-                serde_json::from_slice(bytes).map_err(|_| DialectError::UnexpectedShape(kind))
-            }
-            Self::Parsed(value) => Ok(value),
-        }
-    }
-
     fn restore_reasoning(mut self, dialect: Dialect, text_limit: usize) -> Result<Self> {
         if matches!(
             dialect,
@@ -565,6 +564,17 @@ impl RequestInput<'_> {
         }
         Ok(self)
     }
+}
+
+/// Parse a whole reply. The connection can close inside the JSON text.
+fn read_whole(body: &[u8]) -> std::result::Result<Value, ReplyError> {
+    serde_json::from_slice(body).map_err(|error| {
+        if error.is_eof() {
+            ReplyError::Truncated
+        } else {
+            DialectError::InvalidJson("whole reply").into()
+        }
+    })
 }
 
 /// A reply for exactly one prepared request. Each conversion consumes the
@@ -675,36 +685,64 @@ impl ResponseTranslator {
             .unwrap_or_default()
     }
 
-    /// Convert one complete successful response. For an unsuccessful HTTP
-    /// status use [`Self::error`]. Unmodified native bytes are returned
+    /// Convert the whole JSON body of a reply with a successful HTTP status.
+    /// For any other status use [`Self::error`].
+    ///
+    /// A body that reports a failure, or does not say how the reply ended, is
+    /// a [`ReplyError`] and never looks like an answer. A stop for a token
+    /// limit or a content filter is a complete reply.
+    ///
+    /// A same-format body is not inspected. Its unmodified bytes are returned
     /// in their original allocation. Native Responses can require metadata
     /// repair and native Chat can request reasoning normalization.
-    pub fn json(self, body: Bytes) -> Result<Bytes> {
-        if body.is_empty() {
-            return Ok(body);
-        }
+    ///
+    /// ```
+    /// use bytes::Bytes;
+    /// use koaiu_dialect::{Dialect, DialectPair, ReplyError};
+    ///
+    /// let pair = DialectPair {
+    ///     client: Dialect::OpenAiChatCompletions,
+    ///     upstream: Dialect::AnthropicMessages,
+    /// };
+    /// let body = Bytes::from_static(
+    ///     br#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#,
+    /// );
+    /// let read = |reply: &'static str| {
+    ///     let (_, handler) = pair.request(&body).unwrap().into_parts();
+    ///     handler.json(Bytes::from_static(reply.as_bytes()))
+    /// };
+    /// // Some services report errors with a status of 200.
+    /// let failed = r#"{"type":"error","error":{"type":"overloaded_error","message":"busy"}}"#;
+    /// assert!(matches!(read(failed), Err(ReplyError::Failed { .. })));
+    /// assert!(matches!(read(r#"{"id":"msg","type":"mess"#), Err(ReplyError::Truncated)));
+    /// ```
+    pub fn json(self, body: Bytes) -> std::result::Result<Bytes, ReplyError> {
         let from = self.pair.upstream;
         if from == self.pair.client {
-            if from == Dialect::OpenAiResponses || self.options.chat_normalization.applies(from) {
-                let mut value = RequestInput::Wire(&body).response_value("native response")?;
+            let is_repaired =
+                from == Dialect::OpenAiResponses || self.options.chat_normalization.applies(from);
+            if is_repaired && !body.is_empty() {
+                let mut value = read_whole(&body)?;
                 if self.repair_native(&mut value)? {
-                    return Bytes::encode(value);
+                    return Ok(Bytes::encode(value)?);
                 }
             }
             return Ok(body);
         }
-        self.project_json(RequestInput::Wire(&body))
+        let reply = self.decode_whole(read_whole(&body)?)?;
+        Ok(self.encode_reply(reply)?)
     }
 
-    /// Convert an already parsed response. Takes ownership without a
-    /// serialize-and-parse round trip. Exact numeric spellings and duplicate
-    /// fields cannot be recovered from a JSON value.
-    pub fn json_value(self, mut body: Value) -> Result<Value> {
+    /// Convert an already parsed reply by the rules of [`Self::json`]. Takes
+    /// ownership without a serialize-and-parse round trip. Exact numeric
+    /// spellings and duplicate fields cannot be recovered from a JSON value.
+    pub fn json_value(self, mut body: Value) -> std::result::Result<Value, ReplyError> {
         if self.pair.client == self.pair.upstream {
             self.repair_native(&mut body)?;
             return Ok(body);
         }
-        self.project_json(RequestInput::Parsed(body))
+        let reply = self.decode_whole(body)?;
+        Ok(self.encode_reply(reply)?)
     }
 
     /// Convert the body of an unsuccessful HTTP reply to the client's error
@@ -744,8 +782,7 @@ impl ResponseTranslator {
         if client == upstream {
             return body;
         }
-        let failure = Failure::from_http(upstream, status, &body);
-        failure.to_body(client).unwrap_or(body)
+        Failure::from_http(upstream, status, &body).to_body(client)
     }
 
     fn repair_native(&self, value: &mut Value) -> Result<bool> {
@@ -780,7 +817,7 @@ impl ResponseTranslator {
     }
 
     fn failed(&self, failure: Failure) -> ReplyError {
-        let body = failure.to_body(self.pair.client).unwrap_or_default();
+        let body = failure.to_body(self.pair.client);
         let failure = Box::new(failure);
         ReplyError::Failed { failure, body }
     }
@@ -836,12 +873,17 @@ impl ResponseTranslator {
         }
     }
 
-    fn project_json<B: JsonOutput>(self, body: RequestInput<'_>) -> Result<B> {
-        let ir = self.decode_reply(body)?;
-        self.encode_reply(ir)
+    /// Decode a whole reply of another format, unless it failed or was cut off.
+    fn decode_whole(&self, body: Value) -> std::result::Result<IrResponse, ReplyError> {
+        self.check_complete(&body)?;
+        let reply = self.decode_reply(body)?;
+        match &reply.error {
+            Some(error) => Err(self.failed(Failure::decoded(self.pair.upstream, error))),
+            None => Ok(reply),
+        }
     }
 
-    fn decode_reply(&self, body: RequestInput<'_>) -> Result<IrResponse> {
+    fn decode_reply(&self, mut body: Value) -> Result<IrResponse> {
         let from = self.pair.upstream;
         let to = self.pair.client;
         let mut ir = match from {
@@ -849,14 +891,13 @@ impl ResponseTranslator {
                 dialects::anthropic::codec::decode_response(body, to, self)?
             }
             Dialect::OpenAiResponses => {
-                let mut value = body.response_value("responses response")?;
                 if self.options.reconstruct_responses_terminal_output {
                     let _ = dialects::responses::terminal::normalize_responses_completion(
-                        &mut value, false,
+                        &mut body, false,
                     );
                 }
                 dialects::responses::codec::decode_response(
-                    value,
+                    body,
                     self.return_context.reasoning_text_limit,
                     self.replay_projection(),
                 )?
@@ -867,6 +908,12 @@ impl ResponseTranslator {
             }
             _ => return Err(DialectError::UnsupportedPair { from, to }),
         };
+        let mut call_ids = self.return_context.reply_call_ids();
+        for item in &mut ir.outputs {
+            if let IrOutputItem::ToolCall(call) = item {
+                call.call_id = call_ids.assign(std::mem::take(&mut call.call_id))?;
+            }
+        }
         if let Some(stops) = &self.return_context.local_stops {
             stop::StopFilter::new(Arc::clone(stops)).apply(&mut ir);
         }
@@ -943,13 +990,7 @@ impl ResponseTranslator {
         max_bytes: usize,
     ) -> std::result::Result<Bytes, ReplyError> {
         let DialectPair { client, upstream } = self.pair;
-        let mut value: Value = serde_json::from_slice(body).map_err(|error| {
-            if error.is_eof() {
-                ReplyError::Truncated
-            } else {
-                DialectError::InvalidJson("whole reply").into()
-            }
-        })?;
+        let mut value = read_whole(body)?;
         let mut out = SseOutput::new(max_bytes);
         if client == upstream {
             let include_usage = self.options.chat_include_usage;
@@ -958,11 +999,7 @@ impl ResponseTranslator {
             native_split::split(client, value, include_usage, &mut out)?;
             return Ok(out.bytes.into());
         }
-        self.check_complete(&value)?;
-        let mut whole = self.decode_reply(RequestInput::Parsed(value))?;
-        if let Some(error) = &whole.error {
-            return Err(self.failed(Failure::decoded(upstream, error)));
-        }
+        let mut whole = self.decode_whole(value)?;
         let mut outbound =
             stream_pipeline::client_stream(&self).ok_or(DialectError::UnsupportedPair {
                 from: upstream,
@@ -975,6 +1012,7 @@ impl ResponseTranslator {
         for event in whole.into_events() {
             stream_pipeline::project_ir(
                 vec![event],
+                None,
                 projection,
                 &mut None,
                 &mut outbound,
@@ -993,20 +1031,18 @@ impl ResponseTranslator {
     /// Convert SSE as the consumer polls. The stream owns its state and
     /// stops reading immediately on drop. A failed conversion can read up to
     /// 8 MiB for 5 seconds to determine whether the source completed. No
-    /// bytes are delivered after an error.
+    /// bytes are delivered after an error. Read [`ReplyStream::outcome`] at
+    /// the end.
     ///
     /// # Panics
     /// Poll inside a Tokio runtime with time enabled. Failure recovery
     /// creates a timer on its first use.
     #[cfg(feature = "async-stream")]
-    pub fn stream<S, E>(
-        self,
-        source: S,
-    ) -> impl Stream<Item = std::result::Result<Bytes, DialectStreamError<E>>>
+    pub fn stream<S, E>(self, source: S) -> ReplyStream<S>
     where
         S: Stream<Item = std::result::Result<Bytes, E>>,
     {
-        async_stream::project_sse_stream(source, self)
+        ReplyStream::new(source, self)
     }
 
     /// Accept complete SSE frames and reuse the producer's decoded events.
@@ -1016,24 +1052,22 @@ impl ResponseTranslator {
     /// # Panics
     /// Failure recovery requires a Tokio runtime with time enabled.
     #[cfg(feature = "async-stream")]
-    pub fn frame_stream<S, E>(
-        self,
-        source: S,
-    ) -> impl Stream<Item = std::result::Result<Bytes, DialectStreamError<E>>>
+    pub fn frame_stream<S, E>(self, source: S) -> ReplyStream<S>
     where
         S: Stream<Item = std::result::Result<crate::sse::WireSseFrame, E>>,
     {
-        async_stream::project_sse_stream(source, self)
+        ReplyStream::new(source, self)
     }
 
-    /// Convert a non-SSE JSON body received in chunks. Native passthrough
-    /// preserves chunk ownership. Repair or cross conversion buffers up to
-    /// 128 MiB through EOF, then emits one body. No task is spawned.
+    /// Convert a non-SSE JSON body received in chunks, by the rules of
+    /// [`Self::json`]. Native passthrough preserves chunk ownership. Repair or
+    /// cross conversion buffers up to 128 MiB through EOF, then emits one
+    /// body. No task is spawned.
     #[cfg(feature = "async-stream")]
     pub fn json_stream<S, E>(
         self,
         source: S,
-    ) -> impl Stream<Item = std::result::Result<Bytes, DialectStreamError<E>>>
+    ) -> impl Stream<Item = std::result::Result<Bytes, JsonStreamError<E>>>
     where
         S: Stream<Item = std::result::Result<Bytes, E>>,
     {
@@ -1088,6 +1122,11 @@ impl ResponsesRounds {
     /// single-use Responses projection. The caller must preserve tool
     /// identities when adding results and history to the next request.
     pub fn request(&self, body: Bytes) -> RequestTranslation {
+        let mut return_context = self.return_context.clone();
+        // Earlier rounds are only in this body.
+        if self.upstream == Dialect::OpenAiChatCompletions {
+            return_context.add_call_ids(dialects::chat::codec::sent_call_ids(&body));
+        }
         RequestTranslation {
             body,
             reply: ResponseTranslator {
@@ -1096,7 +1135,7 @@ impl ResponsesRounds {
                     upstream: self.upstream,
                 },
                 options: self.options.clone(),
-                return_context: self.return_context.clone(),
+                return_context,
             },
             facts: None,
         }

@@ -366,7 +366,7 @@ impl ResponsesStreamIn {
                                     .get("call_id")
                                     .or_else(|| item.get("id"))
                                     .and_then(Value::as_str)
-                                    .unwrap_or("call_unknown")
+                                    .unwrap_or_default()
                                     .to_owned();
                                 let name = item
                                     .get("name")
@@ -470,7 +470,7 @@ impl ResponsesStreamIn {
                                     .get("call_id")
                                     .or_else(|| item.get("id"))
                                     .and_then(Value::as_str)
-                                    .unwrap_or("call_custom")
+                                    .unwrap_or_default()
                                     .to_owned();
                                 let name = item
                                     .get("name")
@@ -525,7 +525,7 @@ impl ResponsesStreamIn {
                                     .get("call_id")
                                     .or_else(|| item.get("id"))
                                     .and_then(Value::as_str)
-                                    .unwrap_or("call_tool_search")
+                                    .unwrap_or_default()
                                     .to_owned();
                                 let args = item
                                     .get("arguments")

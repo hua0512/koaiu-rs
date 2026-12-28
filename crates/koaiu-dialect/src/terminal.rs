@@ -35,7 +35,9 @@ use crate::{
             is_statusless_request_error, responses_error_message, responses_error_object,
         },
     },
+    error::DialectError,
     ir::{IrStopReason, IrTerminalError},
+    translate::ReplyError,
 };
 
 const MAX_NAME_BYTES: usize = 128;
@@ -238,15 +240,25 @@ impl FailureKind {
     }
 }
 
-/// An error that an upstream reported, in an HTTP reply or inside a reply
-/// that began successfully. The texts come from the provider and can contain
+/// Why a client gets no answer, and the way to tell it.
+///
+/// Usually an upstream reported it, in an HTTP reply or inside a reply that
+/// began successfully. The texts then come from the provider and can contain
 /// parts of the request. `Debug` does not show them.
+///
+/// | What happened | Constructor |
+/// | --- | --- |
+/// | The client's request cannot be converted | [`Failure::from_request_error`] |
+/// | The upstream answered with an error status | [`Failure::from_http`] |
+/// | A whole reply failed, ended early or cannot be converted | `Failure::from` a [`ReplyError`], also with `?` |
+/// | The host has its own reason | [`Failure::new`] |
 #[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct Failure {
     pub kind: FailureKind,
     /// The HTTP status of the reply. For a failure inside a successful reply,
-    /// the status that the error object states, if any.
+    /// the status that the error object states, if any. [`Self::http_status`]
+    /// fills the gap.
     pub status: Option<u16>,
     /// The provider's own name for this failure, up to 128 bytes. Messages
     /// has it in `type`, GenerateContent in `status` and the others in `code`.
@@ -267,7 +279,95 @@ impl std::fmt::Debug for Failure {
     }
 }
 
+/// What to tell the client if there is no whole reply. The provider's own
+/// failure stays as it is. For anything else the upstream is at fault, which
+/// is a status of 502.
+///
+/// There is no such conversion for [`DialectError`], because the client is to
+/// blame for one from a request, but not for one from a reply. See
+/// [`Failure::from_request_error`].
+impl From<ReplyError> for Failure {
+    fn from(error: ReplyError) -> Self {
+        match error {
+            ReplyError::Failed { failure, .. } => *failure,
+            error => Self {
+                status: Some(502),
+                ..Self::new(FailureKind::Internal, error.to_string())
+            },
+        }
+    }
+}
+
 impl Failure {
+    /// A failure that the host itself decides on, such as a timeout or a
+    /// client without access. The client reads the message.
+    ///
+    /// The status follows from `kind`. Set [`Self::status`] for another one.
+    ///
+    /// ```
+    /// use koaiu_dialect::{Dialect, terminal::{Failure, FailureKind}};
+    ///
+    /// let failure = Failure::new(FailureKind::Timeout, "The upstream did not answer in time.");
+    /// assert_eq!(failure.http_status(), 504);
+    /// let body = failure.to_body(Dialect::AnthropicMessages);
+    /// let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    /// assert_eq!(body["error"]["type"], "timeout_error");
+    /// ```
+    #[must_use]
+    pub fn new(kind: FailureKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            status: None,
+            code: None,
+            error_type: None,
+            message: Some(message.into()),
+            param: None,
+        }
+    }
+
+    /// The refusal of a request that [`DialectPair`](crate::DialectPair) could
+    /// not convert. The client has to change it. If one field caused it, the
+    /// message names that field, and an OpenAI client also gets it in `param`.
+    /// For your own log use [`DialectError::diagnostic`], which has the formats.
+    ///
+    /// ```
+    /// use bytes::Bytes;
+    /// use koaiu_dialect::{Dialect, DialectPair, terminal::Failure};
+    ///
+    /// let pair = DialectPair {
+    ///     client: Dialect::OpenAiChatCompletions,
+    ///     upstream: Dialect::AnthropicMessages,
+    /// };
+    /// let body = Bytes::from_static(br#"{"messages":[{"role":"user","content":"hi"}]}"#);
+    /// let failure = Failure::from_request_error(&pair.request(&body).unwrap_err());
+    /// assert_eq!(failure.http_status(), 400);
+    /// let body: serde_json::Value =
+    ///     serde_json::from_slice(&failure.to_body(pair.client)).unwrap();
+    /// assert_eq!(body["error"]["type"], "invalid_request_error");
+    /// assert_eq!(body["error"]["param"], "/model");
+    /// assert_eq!(body["error"]["message"], "/model: the value is missing or invalid");
+    /// ```
+    #[must_use]
+    pub fn from_request_error(error: &DialectError) -> Self {
+        let kind = match error {
+            DialectError::ReasoningLimit { .. } => FailureKind::TooLarge,
+            DialectError::Serialize => FailureKind::Internal,
+            _ => FailureKind::InvalidRequest,
+        };
+        // The client does not have to learn which upstream was chosen.
+        let message = match error {
+            DialectError::SemanticLoss(at) => format!("{}: {}", at.path, at.code.reason()),
+            DialectError::UnsupportedTool { .. } => "a requested tool is not supported".to_owned(),
+            error => error.to_string(),
+        };
+        let mut failure = Self::new(kind, message);
+        if let DialectError::SemanticLoss(at) = error {
+            failure.code = Some(at.code.as_str().to_owned());
+            failure.param = Some(at.path.clone());
+        }
+        failure
+    }
+
     /// Read an unsuccessful HTTP reply. Works for any body, because proxies
     /// can replace it with HTML or nothing. A status that is not an error is
     /// ignored, because some providers send errors with a 200.
@@ -391,8 +491,11 @@ impl Failure {
         }
     }
 
-    /// The error in the client's format. `None` if it has no text errors.
-    pub(crate) fn to_body(&self, client: Dialect) -> Option<Bytes> {
+    /// The error body in the client's format. Send it with
+    /// [`Self::http_status`]. Empty for a format that takes no part in
+    /// conversion, because this crate does not know its errors.
+    #[must_use]
+    pub fn to_body(&self, client: Dialect) -> Bytes {
         // The names of an envelope belong to its status, except for a cause
         // that clients are known to look for.
         let kind = match (self.status, self.kind) {
@@ -427,9 +530,9 @@ impl Failure {
                 "message": message,
                 "status": kind.google_status(),
             }}),
-            _ => return None,
+            _ => return Bytes::new(),
         };
-        Some(Bytes::from(body.to_string()))
+        Bytes::from(body.to_string())
     }
 }
 

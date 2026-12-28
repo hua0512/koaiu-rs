@@ -512,7 +512,7 @@ impl ResponsesStreamIn {
                     .get("call_id")
                     .or_else(|| item.get("id"))
                     .and_then(Value::as_str)
-                    .unwrap_or("toolu_0")
+                    .unwrap_or_default()
                     .to_owned();
                 let name = item
                     .get("name")
@@ -548,7 +548,7 @@ impl ResponsesStreamIn {
                     .get("call_id")
                     .or_else(|| item.get("id"))
                     .and_then(Value::as_str)
-                    .unwrap_or("toolu_search")
+                    .unwrap_or_default()
                     .to_owned();
                 self.slots.insert(
                     slot,

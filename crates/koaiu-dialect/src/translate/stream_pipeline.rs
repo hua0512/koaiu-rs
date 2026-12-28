@@ -18,6 +18,7 @@ use crate::{
     },
     error::{DialectError, Result},
     ir::{
+        CallIds,
         reply::ReplyFold,
         stream::{FastDeltaFacts, InboundStream, OutboundStream},
     },
@@ -137,6 +138,7 @@ pub struct SseChunkTranslator {
     responses_terminal_output: Option<ResponsesTerminalOutputNormalizer>,
     responses_metadata: Option<ResponsesMetadataNormalizer>,
     machine: SseMachine,
+    call_ids: CallIds,
     replay_projection: super::ReplayProjection,
     stop_filter: Option<super::stop::StopFilter>,
     source_facts: SourceCompletionFacts,
@@ -201,6 +203,7 @@ impl SseChunkTranslator {
         let replay_projection = reply.replay_projection();
         let options = reply.options;
         let mut context = reply.return_context;
+        let call_ids = context.reply_call_ids();
         let text_limit = context.reasoning_text_limit;
         let stop_filter = context.local_stops.take().map(super::stop::StopFilter::new);
         let machine =
@@ -252,6 +255,7 @@ impl SseChunkTranslator {
                     .with_instructions_echo(options.instructions_echo)
             }),
             machine,
+            call_ids,
             replay_projection,
             stop_filter,
             source_facts: SourceCompletionFacts::default(),
@@ -287,21 +291,27 @@ impl SseChunkTranslator {
 
     /// Attach the current outcome. A conversion failure is permanent.
     fn output(&mut self, bytes: Bytes, error: Option<DialectError>) -> ChunkOutput {
-        let source = self.source_outcome();
         // A failure event is faithful if the source failed or was cut short.
         self.conversion_failed |= error.is_some()
             || (self.emitted_failure
-                && matches!(source, SourceOutcome::Pending | SourceOutcome::Completed));
+                && matches!(
+                    self.source_outcome(),
+                    SourceOutcome::Pending | SourceOutcome::Completed
+                ));
         ChunkOutput {
             bytes,
             error,
-            outcome: StreamOutcome {
-                source,
-                conversion: if self.conversion_failed {
-                    ConversionOutcome::Failed
-                } else {
-                    ConversionOutcome::Converted
-                },
+            outcome: self.outcome(),
+        }
+    }
+
+    pub(super) fn outcome(&self) -> StreamOutcome {
+        StreamOutcome {
+            source: self.source_outcome(),
+            conversion: if self.conversion_failed {
+                ConversionOutcome::Failed
+            } else {
+                ConversionOutcome::Converted
             },
         }
     }
@@ -824,6 +834,7 @@ impl SseChunkTranslator {
                     self.emitted_failure |= has_failure(&events);
                     project_ir(
                         events,
+                        Some(&mut self.call_ids),
                         self.replay_projection,
                         &mut self.stop_filter,
                         outbound,
@@ -862,6 +873,7 @@ impl SseChunkTranslator {
                 self.emitted_failure |= has_failure(&events);
                 project_ir(
                     events,
+                    Some(&mut self.call_ids),
                     self.replay_projection,
                     &mut self.stop_filter,
                     outbound,
@@ -880,15 +892,23 @@ fn has_failure(events: &[crate::ir::stream::IrStreamEvent]) -> bool {
         .any(|event| matches!(event, crate::ir::stream::IrStreamEvent::Failed { .. }))
 }
 
+/// Send events to the client's encoder. `call_ids` is absent for events from a
+/// whole reply, whose calls already have their IDs.
 pub(super) fn project_ir(
     events: Vec<crate::ir::stream::IrStreamEvent>,
+    mut call_ids: Option<&mut CallIds>,
     projection: super::ReplayProjection,
     filter: &mut Option<super::stop::StopFilter>,
     outbound: &mut OutboundStream,
     out: &mut Vec<u8>,
 ) -> Result<()> {
     use crate::ir::stream::IrStreamEvent;
-    for event in events {
+    for mut event in events {
+        if let IrStreamEvent::ToolCallStart { call_id, .. } = &mut event
+            && let Some(ids) = &mut call_ids
+        {
+            *call_id = ids.assign(std::mem::take(call_id))?;
+        }
         if let IrStreamEvent::ReasoningStart {
             replay: Some(replay),
             ..

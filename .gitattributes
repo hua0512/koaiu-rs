@@ -1,0 +1,2 @@
+# The catalog tests compare digests and check.sh needs LF, also on Windows.
+* text=auto eol=lf

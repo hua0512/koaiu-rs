@@ -1,7 +1,7 @@
 //! A stream collected into one JSON body, and one JSON body sent as a stream.
 use std::ops::ControlFlow;
 
-use koaiu_dialect::translate::{CollectLimits, ReplyError, ReplyLimit};
+use koaiu_dialect::{CollectLimits, translate::ReplyLimit};
 
 use super::*;
 
@@ -209,15 +209,30 @@ fn a_broken_stream_has_no_whole_reply() {
 }
 
 #[test]
-fn a_whole_reply_without_an_end_or_with_a_failure_is_not_streamed() {
+fn a_whole_reply_without_an_end_or_with_a_failure_is_no_reply() {
     let sent = reply([text("Sunny")], Stop::End);
     for pair in pairs() {
-        let stream = |body: &str| End::of(handler(pair).sse_from_json(body.as_bytes(), 1 << 20));
+        let stream = |body: &str| {
+            let end = End::of(handler(pair).sse_from_json(body.as_bytes(), 1 << 20));
+            // Without a conversion `json` does not look at the body.
+            if pair.client != pair.upstream {
+                let body = Bytes::from(body.to_owned());
+                let whole = End::of(handler(pair).json(body.clone()));
+                assert_eq!(whole, end, "{pair:?}");
+                if let Ok(value) = serde_json::from_slice(&body) {
+                    let parsed = handler(pair).json_value(value);
+                    let parsed = End::of(parsed.map(|value| value.to_string().into()));
+                    assert_eq!(parsed, end, "{pair:?}");
+                }
+            }
+            end
+        };
         let body = whole(pair.upstream, &sent);
         let text = body.to_string();
         assert_eq!(stream(&text[..text.len() - 9]), End::Truncated, "{pair:?}");
         assert_eq!(stream(""), End::Truncated, "{pair:?}");
         assert!(matches!(stream("{]"), End::Rejected(_)), "{pair:?}");
+        assert_eq!(stream("{}"), End::Truncated, "{pair:?}");
 
         let mut open = body;
         match pair.upstream {

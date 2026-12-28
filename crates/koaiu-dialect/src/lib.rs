@@ -36,18 +36,24 @@
 //! assert_eq!(diagnostic.code, koaiu_dialect::diagnostics::ConversionCode::InvalidRequest);
 //! ```
 //!
-//! For request-only use, take [`RequestTranslation::into_body`]. To edit a
-//! parsed body, pass [`translate::RequestInput::Parsed`] to [`DialectPair::request_value`].
+//! A whole reply that failed, broke off or cannot be converted is a
+//! [`ReplyError`]. [`Failure`] turns it, a refused request or a decision of
+//! your own into a status and a body in the client's error format.
+//!
+//! For request-only use, take [`RequestTranslation::into_body`]. To edit the
+//! result as a JSON value, use [`DialectPair::request_value`].
 //! Use [`ResponseTranslator::chunks`] for incremental server-sent events.
 //! With the `async-stream` feature, `reply.stream(source)` accepts an owned
 //! or borrowed byte stream. Poll with Tokio time enabled for bounded failure
 //! recovery. Dropping the stream stops reads. Deliver any prefix before the
-//! error and avoid replay after output has reached a consumer.
+//! error and avoid replay after output has reached a consumer. An output
+//! without an error is not proof of success, so read the outcome at the end.
 //!
 //! Native conversions share the original [`bytes::Bytes`] when unchanged.
 //! Reasoning replay, Responses metadata repair and optional Chat normalization
 //! can rewrite a native body. Converting between formats can discard optional
-//! fields and orphaned tool results. [`RequestTranslation::omissions`] lists
+//! fields and orphaned tool results, and gives each call that has no ID of its
+//! own the next free `call_N`. [`RequestTranslation::omissions`] lists
 //! the request controls that were not carried. Strict defaults reject unrepresentable
 //! tool schemas and opaque replay material. See [`RequestOptions`] and
 //! [`ResponseOptions`] for explicit opt-ins. [`decisions`] handles structured Decisions separately.
@@ -88,9 +94,10 @@ pub mod web_search;
 
 pub use error::{DialectError, Result};
 pub use koaiu_protocol::Dialect;
+pub use terminal::{Failure, FailureKind};
 pub use translate::{
-    DialectPair, ModelFacts, RequestOptions, RequestTranslation, ResponseOptions,
-    ResponseTranslator,
+    CollectLimits, DialectPair, ModelFacts, ReplyError, RequestOptions, RequestTranslation,
+    ResponseOptions, ResponseTranslator, SourceOutcome,
 };
 
 struct CountingWriter(usize);

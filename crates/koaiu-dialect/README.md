@@ -3,15 +3,48 @@
 Convert a request and its matching response between supported model protocols.
 The default build works synchronously and needs no runtime.
 
+The package is not on crates.io. The [repository](https://github.com/hua0512/koaiu-rs#add-it-to-your-project) shows how to add it to your project.
+
 ## One request, one reply
 
 Create a `DialectPair` with the client's format and the upstream format. Call `pair.request(&body)` before sending anything. Keep the two values from `into_parts()` together. The first is the outbound `Bytes`. The second remembers how to restore tool names, argument wrappers and call IDs. Use `into_body()` for a one-way conversion.
 
-Consume the reply with `json(bytes)` for a complete response or `chunks()` for incremental SSE. For a parsed object use `request_value(RequestInput::Parsed(value), &options)` and `json_value(value)`. Pass `ResponseOptions::default().with_created_at(seconds)` to `reply.with_options(...)` to supply a timestamp when the upstream omits it. An explicit upstream timestamp takes precedence.
+Consume the reply with `json(bytes)` for a complete response or `chunks()` for incremental SSE. `json` returns a `ReplyError` if a body in another format reports a failure, does not say how the reply ended or cannot be converted. It never turns such a body into an answer. For a parsed object use `request_value(value, &options)` and `json_value(value)`. Pass `ResponseOptions::default().with_created_at(seconds)` to `reply.with_options(...)` to supply a timestamp when the upstream omits it. An explicit upstream timestamp takes precedence.
 
-Before sending, `model()` and `is_streaming()` give the effective values, which GenerateContent needs for its URL. `omissions()` lists request controls the upstream format or model did not accept, such as `/seed`. All three return `None` when the body passed through uninspected, which includes an empty body. Treat that as unknown and handle a missing model before building a URL.
+Before sending, `model()` and `is_streaming()` give the effective values, which GenerateContent needs for its URL. `omissions()` lists request controls the upstream format or model did not accept, such as `/seed`. All three return `None` for a request that keeps its format, because it passes through uninspected. That means unknown. For a request that changes its format the model is always known.
 
-For an HTTP status that is not a success, call `error(status, bytes)` instead of `json`. It always returns a body in the client's error format, even if a proxy sent HTML or nothing. Headers such as `retry-after` remain yours to forward.
+### When the client gets no answer
+
+Each refusal has a status and a body in the client's own error format.
+
+| What happened | Use |
+| --- | --- |
+| The request cannot be converted | `Failure::from_request_error(&error)` |
+| The upstream answered with an error status | `reply.error(status, body)`, also if a proxy sent HTML or nothing |
+| A whole reply failed, ended early or cannot be converted | `Failure::from(reply_error)` |
+| You decide it, for example after a timeout | `Failure::new(FailureKind::Timeout, message)` |
+
+Call `http_status()` and `to_body(client)` on a `Failure`. Headers such as `retry-after` remain yours to forward. A stream that already began cannot change its status. There the converted events tell the client, and `outcome` tells you.
+
+```rust
+use bytes::Bytes;
+use koaiu_dialect::{Dialect, DialectPair, Failure};
+
+let pair = DialectPair {
+    client: Dialect::AnthropicMessages,
+    upstream: Dialect::OpenAiChatCompletions,
+};
+let request = Bytes::from_static(
+    br#"{"model":"m","max_tokens":9,"messages":[{"role":"user","content":"hi"}]}"#,
+);
+let (_outbound, reply) = pair.request(&request).unwrap().into_parts();
+
+// The connection closed inside the JSON text.
+let error = reply.json(Bytes::from_static(br#"{"id":"r","choices":[{"#)).unwrap_err();
+let failure = Failure::from(error);
+assert_eq!(failure.http_status(), 502);
+assert!(failure.to_body(pair.client).starts_with(br#"{"type":"error""#));
+```
 
 ### When the client and the upstream disagree about streaming
 
@@ -76,7 +109,7 @@ let options = RequestOptions::default()
 
 `terminal::Terminal::read(upstream, &value)` reads one native event or whole reply that you already parsed. It returns the end as completed, incomplete with its reason, or failed, and `None` if the reply has not ended. Neither type says whether to retry.
 
-See the [round trip and typed failure](examples/round_trip.rs), [host with a failing upstream](examples/host.rs), [bridge between SSE and JSON](examples/bridge.rs), [two accounts with their own history](examples/attempts.rs) and [asynchronous stream](examples/stream.rs) examples. The [migration guide](MIGRATION.md) maps 0.1 calls to 0.2.
+See the [round trip and typed failure](examples/round_trip.rs), [host with a failing upstream](examples/host.rs), [bridge between SSE and JSON](examples/bridge.rs), [two accounts with their own history](examples/attempts.rs) and [asynchronous stream](examples/stream.rs) examples. A [whole small gateway](https://github.com/hua0512/koaiu-rs/blob/main/standalone/src/main.rs) uses them together. The [migration guide](MIGRATION.md) covers the changes from 0.2 and from 0.1.
 
 ## Text conversion
 
@@ -103,7 +136,9 @@ Other identifiers, including speech, transcription, realtime, video and standalo
 - Of a Messages search, other formats get the query and the URLs of the results. Encrypted contents, page ages and error codes are lost, for Responses clients the titles as well. A search that failed, or whose result is not in the reply, has the status `failed` in Responses and looks like one without results in GenerateContent. Other server tools of a Messages upstream, such as page fetches and code execution, are left out.
 - Page visits of a Responses reply have no form elsewhere. Chat clients do not get them. Messages and GenerateContent clients get text such as `[Opened web page: ...]`, which can break an answer in a requested JSON format.
 - A search in a Responses history is sent to other formats as text with its query and sources, like a Messages search without encrypted results. Page visits in a history are rejected, because only the provider knows what the model read.
-- GenerateContent can leave out the IDs of calls. The other formats need them, so these calls become `call_0`, `call_1` and so on, without the IDs that the history in the request already has. A call that comes with an ID keeps it, unless another call of the conversation has the same one. The names depend only on the request and the order of the calls, so whole, streamed and bridged replies agree. Turns that the client leaves out of the request cannot be considered.
+- Each call of a conversation has its own ID. A call keeps the one it comes with. If it has none, or another call has the same, it becomes the first free name of `call_0`, `call_1` and so on. GenerateContent can leave IDs out, the old Chat field `function_call` has no place for one, and some servers count from zero in every reply. The names depend only on the request and the order of the calls, so whole, streamed and bridged replies agree. Turns that the client leaves out of the request cannot be considered. A Messages reply in which a call has no ID, or two have the same, is refused, because that format requires them.
+- The same holds for a history that has one ID in several turns. A result belongs to the latest turn that waits for its ID. If two calls of that turn share the ID, the request is refused.
+- Chat clients that send `functions` get calls in `tool_calls`, not in `function_call`. In their history, a `role: "function"` message has only a name. It answers the latest turn that waits for this function, in the order of the calls.
 - A GenerateContent stream reports searches and citations together in its last chunk, up to 1,024 entries and 1 MiB.
 - A Chat stream can return to reasoning after a part of the answer or between calls. Each return becomes a new reasoning item or block at that point. After 128 of them the last one takes the rest. A whole Chat reply has one field for reasoning, so it comes first there.
 - Unrepresentable tool schemas and opaque replay are rejected by default. Choose `permissive_tool_schema` only if dropping unsupported annotations is acceptable. For history, `omit_unusable_signatures` allows loss of native signatures and encrypted state. `strip_foreign_reasoning` additionally permits removal of foreign replay envelopes. The independent reply setting `omit_unrepresentable_replay` permits omission on the return path.
@@ -111,7 +146,7 @@ Other identifiers, including speech, transcription, realtime, video and standalo
 - Synchronous `push` and `finish` can return both bytes and an error. Process the bytes first. Stop at the first error. Call `finish` at EOF for incomplete trailing frames.
 - An empty `error` does not prove success. A provider failure or an early disconnect can be converted without one. Check `finish().outcome`, where `source` and `conversion` are separate facts and `succeeded()` requires both. Same-format Messages and GenerateContent streams are not inspected and report `Unverified`.
 
-Empty byte bodies pass through request and complete JSON translation, even across formats. Check for a required body and validate the transport status separately. Native pass-through does not validate the provider payload.
+A body that changes its format must be complete. An empty request is an error, and so is an empty reply. Optional lists, texts and switches that are `null` count as absent. A body that keeps its format is not checked, and an empty one stays empty.
 
 Treat replay data as untrusted until the host verifies its issuer and intended destination. Both history loss options can keep a visible summary as a Messages thinking block with an empty signature. Some compatible services require this history. For strict endpoints, filter unsigned or unusable history before sending, or reject the request if it cannot be preserved safely. Never supply a placeholder as proof of authenticity.
 
@@ -152,6 +187,8 @@ For both synchronous and asynchronous conversion, cap cumulative response bytes,
 
 Enable `async-stream` and poll inside a Tokio runtime **with time enabled**. Failure recovery creates a timer and can panic without a time driver. `stream` accepts byte chunks. `frame_stream` accepts complete frames, including already decoded events. `json_stream` buffers at most 128 MiB when conversion or repair needs a full body.
 
+The items do not show how the reply ended, because each format has its own event for that. Read `outcome()` and `failure()` of the stream after the last item.
+
 Work advances on demand. Dropping the stream stops reads. After a conversion error, the translator may read up to 8 MiB for up to five seconds to establish source completion. Already buffered tails count toward the byte limit.
 
 | Failure | Caller action |
@@ -161,6 +198,8 @@ Work advances on demand. Dropping the stream stops reads. After a conversion err
 | Translation | Deliver any valid prefix first. No additional source evidence is required by the converter. |
 | TranslationIncomplete | Treat source completion as unknown. Do not infer success from a delivered prefix. |
 
+`json_stream` has only two kinds of error, `Source` and `Reply`. The second holds a `ReplyError`.
+
 Avoid automatic replay once output has been delivered. Keep bodies, tool arguments, signatures and transport errors out of logs.
 
 ## Licensing
@@ -169,4 +208,4 @@ See [LICENSE](LICENSE) for the MIT terms.
 
 ## Versions and upgrades
 
-Version 0.2.0 uses Edition 2024 and targets current stable Rust. Pre-1.0 minor upgrades can change the API. See [MIGRATION.md](MIGRATION.md) for the changes from 0.1. Review the conversion matrix, default options, loss diagnostics, limits and stream completion behavior. Match typed errors with a wildcard for future variants. Replay representative request and response pairs with your application's JSON features and transport chunk sizes before upgrading.
+This is version 0.3.0. Before 1.0 a new minor version can change the API. The [migration guide](MIGRATION.md) lists the changes with the calls before and after. Match errors and kinds with a wildcard, because new ones can be added. Before you upgrade, replay some of your requests and replies with your own JSON features and chunk sizes, and look at omissions, limits and the end of streams.

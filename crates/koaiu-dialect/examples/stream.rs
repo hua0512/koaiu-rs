@@ -35,4 +35,6 @@ async fn run() {
             .unwrap()
             .contains("response.completed")
     );
+    // Every item was `Ok`, which would also be so for a reply that failed.
+    assert!(translated.outcome().succeeded());
 }

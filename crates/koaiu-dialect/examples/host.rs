@@ -1,15 +1,20 @@
-//! Forward one request and decide what the client should receive.
+//! Forward one streamed request and decide what the client should receive.
 //!
 //! The upstream here is a fixed set of bytes. A real host sends `outbound`
 //! and reads the status and body from its own HTTP client.
-use std::error::Error;
-
 use bytes::Bytes;
 use koaiu_dialect::{
-    Dialect, DialectPair, RequestOptions,
-    diagnostics::Omission,
-    translate::{ConversionOutcome, SourceOutcome},
+    Dialect, DialectPair, Failure, FailureKind, SourceOutcome, diagnostics::Omission,
+    translate::ConversionOutcome,
 };
+
+const PAIR: DialectPair = DialectPair {
+    client: Dialect::OpenAiChatCompletions,
+    upstream: Dialect::GeminiGenerateContent,
+};
+
+/// What came back from the HTTP client. `Err` stands for no answer in time.
+type Upstream<'a> = Result<(u16, &'a [&'a str]), ()>;
 
 struct Delivered {
     status: u16,
@@ -19,22 +24,23 @@ struct Delivered {
     complete: bool,
 }
 
-fn forward(
-    client_body: &Bytes,
-    status: u16,
-    upstream: &[&str],
-) -> Result<Delivered, Box<dyn Error>> {
-    let pair = DialectPair {
-        client: Dialect::OpenAiChatCompletions,
-        upstream: Dialect::GeminiGenerateContent,
-    };
-    let sent = pair.request_with_options(client_body, &RequestOptions::default())?;
+/// Every refusal reaches the client in its own error format.
+fn refuse(failure: &Failure) -> Delivered {
+    Delivered {
+        status: failure.http_status(),
+        body: failure.to_body(PAIR.client).into(),
+        complete: false,
+    }
+}
 
-    // An empty body passes through uninspected, so there may be no model.
-    let Some(model) = sent.model() else {
-        return Err("the request has no body to forward".into());
+fn forward(client_body: &Bytes, upstream: Upstream<'_>) -> Delivered {
+    let sent = match PAIR.request(client_body) {
+        Ok(sent) => sent,
+        Err(error) => return refuse(&Failure::from_request_error(&error)),
     };
+
     // GenerateContent takes the model and the streaming mode from the URL.
+    let model = sent.model().expect("the request changed its format");
     let method = match sent.is_streaming() {
         Some(true) => "streamGenerateContent?alt=sse",
         _ => "generateContent",
@@ -46,38 +52,41 @@ fn forward(
     );
 
     // Decide which losses matter. An empty list means nothing was dropped.
-    match sent.omissions() {
-        Some(dropped) => assert_eq!(dropped, [Omission::Control("/seed")]),
-        None => eprintln!("the body was not inspected, so losses are unknown"),
-    }
+    assert_eq!(sent.omissions(), Some(&[Omission::Control("/seed")][..]));
 
     let (_outbound, reply) = sent.into_parts();
+    let (status, chunks) = match upstream {
+        Ok(received) => received,
+        Err(()) => {
+            let message = "The upstream did not answer in time.";
+            return refuse(&Failure::new(FailureKind::Timeout, message));
+        }
+    };
     if status != 200 {
-        let body = Bytes::from(upstream.concat());
-        return Ok(Delivered {
+        return Delivered {
             status,
-            body: reply.error(status, body).into(),
+            body: reply.error(status, chunks.concat().into()).into(),
             complete: false,
-        });
+        };
     }
 
-    let mut chunks = reply.chunks();
+    let mut reply = reply.chunks();
     let mut body = Vec::new();
-    for chunk in upstream {
-        let output = chunks.push(Bytes::copy_from_slice(chunk.as_bytes()));
+    for chunk in chunks {
+        let output = reply.push(Bytes::copy_from_slice(chunk.as_bytes()));
         // Deliver valid bytes before looking at the error.
         body.extend_from_slice(&output.bytes);
         if output.error.is_some() {
             break;
         }
     }
-    let end = chunks.finish();
+    let end = reply.finish();
     body.extend_from_slice(&end.bytes);
     match end.outcome.source {
         SourceOutcome::Completed => {}
         SourceOutcome::Truncated => eprintln!("the upstream closed the stream early"),
         SourceOutcome::Failed => {
-            let kind = chunks.failure().map(|failure| failure.kind);
+            let kind = reply.failure().map(|failure| failure.kind);
             eprintln!("the provider reported a failure: {kind:?}");
         }
         other => eprintln!("completion is not known: {other:?}"),
@@ -85,14 +94,14 @@ fn forward(
     if end.outcome.conversion == ConversionOutcome::Failed {
         eprintln!("the reply could not be converted completely");
     }
-    Ok(Delivered {
+    Delivered {
         status,
         body,
         complete: end.outcome.succeeded(),
-    })
+    }
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
+fn main() {
     let request = Bytes::from_static(
         br#"{"model":"gemini-3-pro","stream":true,"seed":7,
             "messages":[{"role":"user","content":"hello"}]}"#,
@@ -102,22 +111,33 @@ fn main() -> Result<(), Box<dyn Error>> {
     let stop = "data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\
                 \"parts\":[]},\"finishReason\":\"STOP\"}]}\n\n";
 
-    let finished = forward(&request, 200, &[text, stop])?;
+    let finished = forward(&request, Ok((200, &[text, stop])));
     assert!(finished.complete);
     assert!(finished.body.ends_with(b"data: [DONE]\n\n"));
 
-    // Rejected before a URL is built.
-    assert!(forward(&Bytes::new(), 200, &[]).is_err());
-
     // The same text without a terminal is delivered but not complete.
-    let cut_short = forward(&request, 200, &[text])?;
+    let cut_short = forward(&request, Ok((200, &[text])));
     assert!(!cut_short.complete);
     assert!(String::from_utf8_lossy(&cut_short.body).contains("hello"));
 
     let limited = r#"{"error":{"code":429,"message":"slow down","status":"RESOURCE_EXHAUSTED"}}"#;
-    let refused = forward(&request, 429, &[limited])?;
-    let error: serde_json::Value = serde_json::from_slice(&refused.body).unwrap();
-    assert_eq!(refused.status, 429);
-    assert_eq!(error["error"]["type"], "rate_limit_error");
-    Ok(())
+    let refusals = [
+        // Nothing was sent, because the request has no model.
+        (
+            forward(&Bytes::from_static(br#"{"messages":[]}"#), Err(())),
+            400,
+            "invalid_request_error",
+        ),
+        (forward(&request, Err(())), 504, "server_error"),
+        (
+            forward(&request, Ok((429, &[limited]))),
+            429,
+            "rate_limit_error",
+        ),
+    ];
+    for (refused, status, kind) in refusals {
+        let error: serde_json::Value = serde_json::from_slice(&refused.body).unwrap();
+        assert_eq!(refused.status, status, "{error}");
+        assert_eq!(error["error"]["type"], kind);
+    }
 }

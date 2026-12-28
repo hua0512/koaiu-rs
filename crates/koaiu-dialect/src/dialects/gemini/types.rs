@@ -12,16 +12,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-/// Relay responses may encode an absent list as `null` (Vertex-style
-/// `usageMetadata` details). `#[serde(default)]` only covers a missing
-/// key, so accept both forms and normalize to an empty vector.
-fn deserialize_null_as_empty_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
-}
+use crate::dialects::null_as_default;
 
 /// Completion evidence for every candidate requested from Google.
 /// Usage counters and transport EOF do not establish source completion.
@@ -180,11 +171,19 @@ pub(crate) struct Request {
     pub system_instruction: Option<Content>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generation_config: Option<GenerationConfig>,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub tools: Vec<ToolDeclaration>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_config: Option<ToolConfig>,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub safety_settings: Vec<SafetySetting>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -193,9 +192,13 @@ pub(crate) struct Request {
 /// One conversation turn. `role` is `"user"` or `"model"`.
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 pub(crate) struct Content {
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub role: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub parts: Vec<Part>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -210,7 +213,11 @@ pub(crate) struct Part {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     /// Marks a reasoning ("thought") part when `true`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub thought: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thought_signature: Option<String>,
@@ -250,7 +257,11 @@ pub(crate) struct InlineData {
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FileData {
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub mime_type: String,
     pub file_uri: String,
 }
@@ -258,7 +269,7 @@ pub(crate) struct FileData {
 /// Model-emitted tool invocation.
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 pub(crate) struct FunctionCall {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub args: Option<Value>,
@@ -271,10 +282,15 @@ pub(crate) struct FunctionCall {
     #[serde(
         default,
         rename = "willContinue",
+        deserialize_with = "null_as_default",
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub will_continue: bool,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub id: String,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -286,9 +302,17 @@ pub(crate) struct FunctionCall {
 pub(crate) struct FunctionResponse {
     pub name: String,
     pub response: Value,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub parts: Vec<Part>,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub will_continue: Option<bool>,
@@ -325,7 +349,11 @@ pub(crate) struct GenerationConfig {
     /// Full JSON Schema (Draft 2020-12) Gemini enforces on emitted JSON.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response_json_schema: Option<Value>,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub stop_sequences: Vec<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -335,7 +363,7 @@ pub(crate) struct GenerationConfig {
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ThinkingConfig {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub include_thoughts: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking_budget: Option<i32>,
@@ -350,7 +378,11 @@ pub const SKIP_THOUGHT_SIGNATURE: &str = "skip_thought_signature_validator";
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ToolDeclaration {
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub function_declarations: Vec<FunctionDeclaration>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub google_search: Option<GoogleSearch>,
@@ -370,7 +402,11 @@ pub(crate) struct GoogleSearch {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FunctionDeclaration {
     pub name: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub description: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parameters_json_schema: Option<Value>,
@@ -395,9 +431,17 @@ pub(crate) struct ToolConfig {
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FunctionCallingConfig {
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub mode: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub allowed_function_names: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_function_call_arguments: Option<bool>,
@@ -417,13 +461,21 @@ pub(crate) struct SafetySetting {
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Response {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub candidates: Vec<Candidate>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage_metadata: Option<UsageMetadata>,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub response_id: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub model_version: String,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -436,9 +488,13 @@ pub(crate) struct Candidate {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<Content>,
     /// `STOP`, `MAX_TOKENS`, `SAFETY`, `RECITATION`, `MALFORMED_FUNCTION_CALL`, …
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub finish_reason: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub index: u32,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -715,19 +771,19 @@ pub(crate) struct UsageMetadata {
     pub tool_use_prompt_token_count: u64,
     #[serde(
         default,
-        deserialize_with = "deserialize_null_as_empty_vec",
+        deserialize_with = "null_as_default",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub prompt_tokens_details: Vec<TokenDetail>,
     #[serde(
         default,
-        deserialize_with = "deserialize_null_as_empty_vec",
+        deserialize_with = "null_as_default",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub candidates_tokens_details: Vec<TokenDetail>,
     #[serde(
         default,
-        deserialize_with = "deserialize_null_as_empty_vec",
+        deserialize_with = "null_as_default",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub tool_use_prompt_tokens_details: Vec<TokenDetail>,

@@ -2,6 +2,8 @@
 
 Look up offline model capabilities and normalize model identifiers without creating a client.
 
+The package is not on crates.io. The [repository](https://github.com/hua0512/koaiu-rs#add-it-to-your-project) shows how to add it to your project.
+
 ```rust
 use koaiu_models::{EffortFit, ModelQuery};
 

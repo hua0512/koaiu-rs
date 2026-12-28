@@ -114,12 +114,11 @@ fn prompt_blocked(extra: &Map<String, Value>) -> bool {
 }
 
 pub(crate) fn decode_response(
-    body: crate::translate::RequestInput<'_>,
+    body: Value,
     target: Dialect,
     reply: &ResponseTranslator,
 ) -> Result<IrResponse> {
-    let resp: gemini::Response = body
-        .decode()
+    let resp: gemini::Response = serde_json::from_value(body)
         .map_err(|_| DialectError::UnexpectedShape("gemini response"))?;
     gemini::validate_translated_candidates(&resp.candidates, target)?;
     let mut completion = gemini::ResponseCompletion::new(1);
@@ -173,7 +172,6 @@ pub(crate) fn decode_response(
     let mut has_usable_output = false;
 
     if let Some(content) = candidate.and_then(|candidate| candidate.content) {
-        let mut call_ids = reply.return_context.reply_call_ids();
         let mut next_text_ordinal = 0usize;
         for (part_index, part) in content.parts.into_iter().enumerate() {
             gemini::validate_translated_part(&part, part_index, target)?;
@@ -192,7 +190,6 @@ pub(crate) fn decode_response(
             if let Some(call) = function_call {
                 has_tool_call = true;
                 has_usable_output = true;
-                let call_id = call_ids.assign(call.id)?;
                 let name = if call.name.is_empty() {
                     "tool".to_owned()
                 } else {
@@ -211,8 +208,8 @@ pub(crate) fn decode_response(
                     .filter(|s| !s.is_empty())
                     .map(IrCallSignature::Gemini);
                 outputs.push(IrOutputItem::ToolCall(IrOutputToolCall {
-                    item_id: Some(format!("fc_{call_id}")),
-                    call_id,
+                    item_id: None,
+                    call_id: call.id,
                     name,
                     arguments,
                     thought_signature: sig,

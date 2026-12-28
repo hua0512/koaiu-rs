@@ -18,11 +18,10 @@ use crate::{
     },
 };
 pub(crate) fn decode_response(
-    body: crate::translate::RequestInput<'_>,
+    mut value: Value,
     target: crate::Dialect,
     reply: &ResponseTranslator,
 ) -> Result<IrResponse> {
-    let mut value = body.response_value("anthropic response")?;
     // Null counters are absent. Leave every other value for typed validation.
     if let Some(usage) = value.get_mut("usage").and_then(Value::as_object_mut) {
         usage.retain(|_, v| !v.is_null());

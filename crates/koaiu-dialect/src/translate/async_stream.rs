@@ -16,16 +16,18 @@ use crate::{
     Dialect,
     error::DialectError,
     sse::{RawSseFrame, SseDecodeError, SseDecoder, WireSseFrame},
+    terminal::Failure,
 };
 
 use super::{
-    MAX_SSE_EVENT_BYTES, ResponseTranslator,
+    MAX_SSE_EVENT_BYTES, ReplyError, ReplyLimit, ResponseTranslator, StreamOutcome,
     stream_pipeline::{ChunkOutput, SourceCompletionFacts, SseChunkTranslator},
 };
 
 /// A translated stream ends after its first error. Any previously yielded
 /// bytes are a valid prefix. Avoid replaying an already delivered request.
 /// Formatting omits source error details, which may contain response bytes.
+#[non_exhaustive]
 pub enum DialectStreamError<E> {
     /// The transport failed. The original error is available for typed handling.
     Source(E),
@@ -63,6 +65,35 @@ impl<E> fmt::Debug for DialectStreamError<E> {
 
 impl<E> Error for DialectStreamError<E> {}
 
+/// Why [`ResponseTranslator::json_stream`] has no body. Formatting omits
+/// source error details, which may contain response bytes.
+pub enum JsonStreamError<E> {
+    /// The transport failed. The original error is available for typed handling.
+    Source(E),
+    /// The body arrived, but there is no reply for the client in it.
+    Reply(ReplyError),
+}
+
+impl<E> fmt::Display for JsonStreamError<E> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Source(_) => formatter.write_str("source stream failed"),
+            Self::Reply(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl<E> fmt::Debug for JsonStreamError<E> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Source(_) => formatter.write_str("Source(..)"),
+            Self::Reply(error) => formatter.debug_tuple("Reply").field(error).finish(),
+        }
+    }
+}
+
+impl<E> Error for JsonStreamError<E> {}
+
 const MAX_JSON_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
 const TRANSLATION_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const TRANSLATION_DRAIN_BYTES: usize = MAX_SSE_EVENT_BYTES;
@@ -70,24 +101,15 @@ const TRANSLATION_DRAIN_BYTES: usize = MAX_SSE_EVENT_BYTES;
 // frames so neither fragmented nor coalesced streams can monopolize a poll.
 const WORK_PER_POLL: usize = 64;
 
-pub(super) fn project_sse_stream<S, C, E>(
-    inner: S,
-    reply: ResponseTranslator,
-) -> impl Stream<Item = Result<Bytes, DialectStreamError<E>>>
-where
-    S: Stream<Item = Result<C, E>>,
-    C: ProjectionChunk,
-{
-    SseTranslateStream {
-        inner: Some(inner),
-        translator: reply.chunks(),
-        eof_error: None,
-        drain: None,
-    }
-}
-
 pin_project! {
-    struct SseTranslateStream<S> {
+    /// A converted SSE reply, from [`ResponseTranslator::stream`] or
+    /// [`ResponseTranslator::frame_stream`]. Yields the client's bytes.
+    ///
+    /// The items alone do not tell a finished reply from a failed or cut off
+    /// one, because the client's format has its own event for each of them.
+    /// Read [`Self::outcome`] after the last item.
+    #[must_use = "a stream does nothing unless it is polled"]
+    pub struct ReplyStream<S> {
         #[pin]
         inner: Option<S>,
         translator: SseChunkTranslator,
@@ -96,7 +118,42 @@ pin_project! {
     }
 }
 
-pub(super) struct TranslationDrain {
+impl<S> ReplyStream<S> {
+    pub(super) fn new(source: S, reply: ResponseTranslator) -> Self {
+        Self {
+            inner: Some(source),
+            translator: reply.chunks(),
+            eof_error: None,
+            drain: None,
+        }
+    }
+
+    /// Source completion and conversion result, as separate facts. Final once
+    /// the stream has ended or returned an error. After a transport error the
+    /// source stays [`Pending`](super::SourceOutcome::Pending), unless the
+    /// provider had already ended the reply.
+    #[must_use]
+    pub fn outcome(&self) -> StreamOutcome {
+        self.translator.outcome()
+    }
+
+    /// The failure that the provider reported, once the source is
+    /// [`Failed`](super::SourceOutcome::Failed).
+    #[must_use]
+    pub fn failure(&self) -> Option<&Failure> {
+        self.translator.failure()
+    }
+}
+
+impl<S> fmt::Debug for ReplyStream<S> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut out = formatter.debug_struct("ReplyStream");
+        out.field("outcome", &self.outcome())
+            .finish_non_exhaustive()
+    }
+}
+
+pub struct TranslationDrain {
     error: DialectError,
     deadline: Pin<Box<tokio::time::Sleep>>,
     decoder: SseDecoder,
@@ -215,9 +272,13 @@ fn failure<E>(error: DialectError, complete: bool) -> DialectStreamError<E> {
     }
 }
 
-pub(super) trait ProjectionChunk {
+/// Input of a [`ReplyStream`]. Sealed: `Bytes` and `WireSseFrame`.
+pub trait ProjectionChunk {
+    #[doc(hidden)]
     fn wire_len(&self) -> usize;
+    #[doc(hidden)]
     fn project(self, translator: &mut SseChunkTranslator, budget: &mut usize) -> ChunkOutput;
+    #[doc(hidden)]
     fn observe_drain(self, drain: &mut TranslationDrain);
 }
 
@@ -262,7 +323,7 @@ impl ProjectionChunk for WireSseFrame {
     }
 }
 
-impl<S, C, E> Stream for SseTranslateStream<S>
+impl<S, C, E> Stream for ReplyStream<S>
 where
     S: Stream<Item = Result<C, E>>,
     C: ProjectionChunk,
@@ -342,7 +403,7 @@ where
 pub(super) fn json_translate_stream<S, E>(
     inner: S,
     reply: ResponseTranslator,
-) -> impl Stream<Item = Result<Bytes, DialectStreamError<E>>>
+) -> impl Stream<Item = Result<Bytes, JsonStreamError<E>>>
 where
     S: Stream<Item = Result<Bytes, E>>,
 {
@@ -372,7 +433,7 @@ impl<S, E> Stream for JsonTranslateStream<S>
 where
     S: Stream<Item = Result<Bytes, E>>,
 {
-    type Item = Result<Bytes, DialectStreamError<E>>;
+    type Item = Result<Bytes, JsonStreamError<E>>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let mut this = self.project();
@@ -385,7 +446,7 @@ where
                     this.inner.set(None);
                     this.first.take();
                     *this.buffer = Vec::new();
-                    return Poll::Ready(Some(Err(DialectStreamError::Source(error))));
+                    return Poll::Ready(Some(Err(JsonStreamError::Source(error))));
                 }
                 Some(Ok(chunk)) => {
                     if this.reply.is_none() {
@@ -399,9 +460,8 @@ where
                         this.inner.set(None);
                         this.first.take();
                         *this.buffer = Vec::new();
-                        return Poll::Ready(Some(Err(DialectStreamError::Translation(
-                            DialectError::UnexpectedShape("JSON response exceeded byte cap"),
-                        ))));
+                        let error = ReplyError::TooLarge(ReplyLimit::JsonBytes);
+                        return Poll::Ready(Some(Err(JsonStreamError::Reply(error))));
                     }
                     if buffered == 0 {
                         *this.first = Some(chunk);
@@ -422,12 +482,10 @@ where
                         .first
                         .take()
                         .unwrap_or_else(|| Bytes::from(std::mem::take(this.buffer)));
-                    if body.is_empty() {
+                    if body.is_empty() && reply.pair.client == reply.pair.upstream {
                         return Poll::Ready(None);
                     }
-                    return Poll::Ready(Some(
-                        reply.json(body).map_err(DialectStreamError::Translation),
-                    ));
+                    return Poll::Ready(Some(reply.json(body).map_err(JsonStreamError::Reply)));
                 }
             }
         }

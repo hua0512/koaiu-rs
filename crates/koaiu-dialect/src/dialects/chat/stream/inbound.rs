@@ -35,6 +35,7 @@ const MAX_REASONING_ITEMS: usize = 128;
 #[derive(Debug)]
 struct StreamChatToolCall {
     slot: usize,
+    /// As the upstream sent it. Empty if it did not.
     id: String,
     name: String,
     arguments: String,
@@ -77,6 +78,8 @@ pub(crate) struct ChatStreamIn {
     think_tags: ThinkTagSplitter,
     message_slot: Option<usize>,
     tool_calls: BTreeMap<u64, StreamChatToolCall>,
+    /// The only call came in the legacy field `function_call`.
+    is_legacy_call: bool,
     accumulated_bytes: usize,
     finish_reason: Option<IrStopReason>,
     source_done: bool,
@@ -105,6 +108,7 @@ impl ChatStreamIn {
             think_tags: ThinkTagSplitter::default(),
             message_slot: None,
             tool_calls: BTreeMap::new(),
+            is_legacy_call: false,
             accumulated_bytes: 0,
             finish_reason: None,
             source_done: false,
@@ -243,6 +247,9 @@ impl ChatStreamIn {
         // Pre-validate every tool call entry and total byte budget before mutating state.
         let mut tool_bytes = 0usize;
         if let Some(tool_calls) = delta.tool_calls.as_deref() {
+            if self.is_legacy_call && !tool_calls.is_empty() {
+                return Ok(None);
+            }
             for tool_call in tool_calls {
                 if !tool_call.custom.is_absent() {
                     return Ok(None);
@@ -618,18 +625,23 @@ impl ChatStreamIn {
             }
         }
 
-        if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
+        let tool_calls = delta.get("tool_calls").and_then(Value::as_array);
+        if let Some(tool_calls) = tool_calls.filter(|calls| !calls.is_empty()) {
+            if self.is_legacy_call {
+                return Err(DialectError::UnexpectedShape(
+                    "Chat reply has calls in function_call and in tool_calls",
+                ));
+            }
             for tool_call in tool_calls {
                 self.push_tool_call_delta(tool_call, out)?;
             }
-        } else if let Some(legacy_fn) = delta.get("function_call").filter(|v| v.is_object()) {
-            let synthetic = json!({
-                "index": 0,
-                "id": "call_legacy_0",
-                "type": "function",
-                "function": legacy_fn,
-            });
-            self.push_tool_call_delta(&synthetic, out)?;
+        } else if let Some(legacy_fn) = delta.get("function_call").filter(|v| v.is_object())
+            // An upstream that sends both forms repeats the call.
+            && (self.is_legacy_call || self.tool_calls.is_empty())
+        {
+            self.is_legacy_call = true;
+            let call = json!({"index": 0, "type": "function", "function": legacy_fn});
+            self.push_tool_call_delta(&call, out)?;
         }
 
         if let Some(finish_reason) = choice
@@ -679,7 +691,7 @@ impl ChatStreamIn {
                 .get("id")
                 .and_then(Value::as_str)
                 .is_some_and(|id| {
-                    !id.is_empty() && id != call.id && (call.announced || call.id != "call_unknown")
+                    !id.is_empty() && id != call.id && (call.announced || !call.id.is_empty())
                 });
             let changed_kind = if call.is_custom {
                 tool_call.get("function").is_some_and(Value::is_object)
@@ -738,7 +750,6 @@ impl ChatStreamIn {
             .get("id")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .or(is_new.then_some("call_unknown"))
             && call.id != id
         {
             id.clone_into(&mut call.id);

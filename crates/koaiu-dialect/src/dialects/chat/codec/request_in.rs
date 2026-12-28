@@ -44,19 +44,25 @@ pub(crate) fn decode_request(
         })
         .chain(own_ids.values().cloned())
         .collect::<HashSet<_>>();
-    let mut pending_calls = HashMap::<String, IrToolCallKind>::new();
+    let mut pending_calls = PendingCalls::default();
     // Tracks unanswered calls from the immediately preceding assistant turn so
     // anonymous `role: "tool"` messages (omitted/null `tool_call_id`) pair in
     // declaration order without leaking across later turns.
     let mut pending_batch = VecDeque::<(String, bool)>::new();
-    let mut legacy_calls = HashMap::<String, VecDeque<String>>::new();
+    // Unanswered `function_call`s by name, grouped by turn. A result only has
+    // the name, so it belongs to the latest turn that waits for one.
+    let mut legacy_calls = HashMap::<String, Vec<(usize, VecDeque<String>)>>::new();
     let mut next_legacy_id = 0_u64;
+    let mut turn = 0_usize;
 
     let mut items = Vec::new();
     for (msg_idx, message) in req.messages.into_iter().enumerate() {
         let msg_path = format!("/messages/{msg_idx}");
         if !matches!(message.role.as_str(), "tool" | "function") {
             pending_batch.clear();
+        }
+        if !matches!(message.role.as_str(), "assistant" | "tool" | "function") {
+            turn += 1;
         }
         match message.role.as_str() {
             "system" | "developer" => {
@@ -125,12 +131,7 @@ pub(crate) fn decode_request(
                         &mut used_call_ids,
                         identity,
                     ) {
-                        if pending_calls.contains_key(&tc.call_id) {
-                            return Err(DialectError::UnexpectedShape(
-                                "duplicate unanswered Chat tool call ID",
-                            ));
-                        }
-                        pending_calls.insert(tc.call_id.clone(), tc.kind);
+                        pending_calls.add(tc.call_id.clone(), tc.kind);
                         pending_batch.push_back((tc.call_id.clone(), synthesized));
                         items.push(IrInputItem::ToolCall(tc));
                     }
@@ -148,88 +149,53 @@ pub(crate) fn decode_request(
                         call_id.clone(),
                         format!("{msg_path}/function_call"),
                     ) {
-                        legacy_calls
-                            .entry(tc.name.clone())
-                            .or_default()
-                            .push_back(call_id.clone());
-                        pending_calls.insert(call_id, tc.kind);
+                        let waiting = legacy_calls.entry(tc.name.clone()).or_default();
+                        match waiting.last_mut().filter(|(made, _)| *made == turn) {
+                            Some((_, ids)) => ids.push_back(call_id.clone()),
+                            None => waiting.push((turn, VecDeque::from([call_id.clone()]))),
+                        }
+                        pending_calls.add(call_id, tc.kind);
                         items.push(IrInputItem::ToolCall(tc));
                     }
                 }
             }
             "tool" | "function" => {
-                let (call_id, kind) =
-                    if message.role == "function" {
-                        let id = message
-                            .extra
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .and_then(|name| legacy_calls.get_mut(name))
-                            .and_then(VecDeque::pop_front)
-                            .ok_or(DialectError::UnexpectedShape(
-                                "Chat tool result has no unanswered call",
-                            ))?;
-                        let kind =
-                            pending_calls
-                                .remove(&id)
-                                .ok_or(DialectError::UnexpectedShape(
-                                    "Chat tool result has no unanswered call",
-                                ))?;
-                        (id, kind)
-                    } else {
-                        match message.tool_call_id {
-                            Some(raw_id) if !raw_id.trim().is_empty() => {
-                                let id = own_ids.remove(&(msg_idx, None)).unwrap_or(raw_id);
-                                let kind = pending_calls.remove(&id).ok_or(
-                                    DialectError::UnexpectedShape(
-                                        "Chat tool result has no unanswered call",
-                                    ),
-                                )?;
-                                if let Some(pos) = pending_batch
-                                    .iter()
-                                    .position(|(pending_id, _)| pending_id == &id)
-                                {
-                                    pending_batch.remove(pos);
-                                }
-                                (id, kind)
+                let no_call =
+                    || DialectError::UnexpectedShape("Chat tool result has no unanswered call");
+                let call_id = if message.role == "function" {
+                    let name = message.extra.get("name").and_then(Value::as_str);
+                    name.and_then(|name| legacy_calls.get_mut(name))
+                        .and_then(next_answered)
+                        .ok_or_else(no_call)?
+                } else {
+                    match message.tool_call_id {
+                        Some(raw_id) if !raw_id.trim().is_empty() => {
+                            let id = own_ids.remove(&(msg_idx, None)).unwrap_or(raw_id);
+                            if let Some(pos) = pending_batch
+                                .iter()
+                                .position(|(pending_id, _)| pending_id == &id)
+                            {
+                                pending_batch.remove(pos);
                             }
-                            Some(_) => {
-                                // Explicit empty string only pairs when the upstream
-                                // assistant call itself lacked an ID and received a
-                                // synthesized ID; explicit empty IDs against real
-                                // call IDs still fail closed.
-                                let pos = pending_batch
-                                    .iter()
-                                    .position(|(_, synthesized)| *synthesized)
-                                    .ok_or(DialectError::UnexpectedShape(
-                                        "Chat tool result has no unanswered call",
-                                    ))?;
-                                let (id, _) =
-                                    pending_batch.remove(pos).expect("position in bounds");
-                                let kind = pending_calls.remove(&id).ok_or(
-                                    DialectError::UnexpectedShape(
-                                        "Chat tool result has no unanswered call",
-                                    ),
-                                )?;
-                                (id, kind)
-                            }
-                            None => {
-                                // Omitted or null `tool_call_id` pairs FIFO with the
-                                // immediately preceding assistant tool-call batch.
-                                let (id, _) = pending_batch.pop_front().ok_or(
-                                    DialectError::UnexpectedShape(
-                                        "Chat tool result has no unanswered call",
-                                    ),
-                                )?;
-                                let kind = pending_calls.remove(&id).ok_or(
-                                    DialectError::UnexpectedShape(
-                                        "Chat tool result has no unanswered call",
-                                    ),
-                                )?;
-                                (id, kind)
-                            }
+                            id
                         }
-                    };
+                        Some(_) => {
+                            // Explicit empty string only pairs when the upstream
+                            // assistant call itself lacked an ID and received a
+                            // synthesized ID; explicit empty IDs against real
+                            // call IDs still fail closed.
+                            let pos = pending_batch
+                                .iter()
+                                .position(|(_, synthesized)| *synthesized)
+                                .ok_or_else(no_call)?;
+                            pending_batch.remove(pos).ok_or_else(no_call)?.0
+                        }
+                        // Omitted or null `tool_call_id` pairs FIFO with the
+                        // immediately preceding assistant tool-call batch.
+                        None => pending_batch.pop_front().ok_or_else(no_call)?.0,
+                    }
+                };
+                let kind = pending_calls.answer(&call_id).ok_or_else(no_call)?;
                 let (content, is_error) = decode_chat_tool_content(message.content, &msg_path);
                 items.push(IrInputItem::ToolResult(IrToolResult {
                     call_id,
@@ -713,6 +679,22 @@ fn decode_chat_user_message(content: ChatContent, path: String) -> Option<IrInpu
     }
 }
 
+/// Calls without a result. Several can have the same ID, and
+/// [`separate_repeated_calls`](crate::ir::separate_repeated_calls) then finds
+/// out which one a result belongs to.
+#[derive(Default)]
+struct PendingCalls(HashMap<String, Vec<IrToolCallKind>>);
+
+impl PendingCalls {
+    fn add(&mut self, id: String, kind: IrToolCallKind) {
+        self.0.entry(id).or_default().push(kind);
+    }
+
+    fn answer(&mut self, id: &str) -> Option<IrToolCallKind> {
+        self.0.get_mut(id)?.pop()
+    }
+}
+
 /// A message, and the call in it. Without a call it is a result.
 type IdPosition = (usize, Option<usize>);
 
@@ -986,6 +968,16 @@ fn deterministic_chat_call_id(
         }
     }
     unreachable!("u64 suffix space cannot be exhausted")
+}
+
+/// The first unanswered call of the latest turn that has one.
+fn next_answered(waiting: &mut Vec<(usize, VecDeque<String>)>) -> Option<String> {
+    let (_, ids) = waiting.last_mut()?;
+    let id = ids.pop_front();
+    if ids.is_empty() {
+        waiting.pop();
+    }
+    id
 }
 
 fn decode_legacy_function_call(call: Value, call_id: String, path: String) -> Option<IrToolCall> {

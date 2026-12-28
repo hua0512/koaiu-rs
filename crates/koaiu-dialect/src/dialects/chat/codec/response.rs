@@ -24,11 +24,7 @@ use super::{
     chat_reasoning_text, chat_wire_annotation, merge_reasoning_details, non_empty_arguments,
     normalize_chat_annotation, validate_buffered_details,
 };
-pub(crate) fn decode_response(
-    body: crate::translate::RequestInput<'_>,
-    reply: &ResponseTranslator,
-) -> Result<IrResponse> {
-    let mut resp = body.response_value("chat response")?;
+pub(crate) fn decode_response(mut resp: Value, reply: &ResponseTranslator) -> Result<IrResponse> {
     if reply
         .options
         .chat_normalization
@@ -147,11 +143,7 @@ pub(crate) fn decode_response(
         if tool_calls.is_empty()
             && let Some(legacy_fn) = message.get("function_call").filter(|v| v.is_object())
         {
-            tool_calls.push(json!({
-                "id": "call_legacy_0",
-                "type": "function",
-                "function": legacy_fn,
-            }));
+            tool_calls.push(json!({"type": "function", "function": legacy_fn}));
         }
         let refusal = message
             .get("refusal")
@@ -199,7 +191,7 @@ pub(crate) fn decode_response(
                     call_id: call
                         .get("id")
                         .and_then(Value::as_str)
-                        .unwrap_or("call_unknown")
+                        .unwrap_or_default()
                         .to_owned(),
                     name,
                     arguments: json!({ "input": input }).to_string(),
@@ -232,7 +224,7 @@ pub(crate) fn decode_response(
                 call_id: call
                     .get("id")
                     .and_then(Value::as_str)
-                    .unwrap_or("call_unknown")
+                    .unwrap_or_default()
                     .to_owned(),
                 name: chat_name.to_owned(),
                 arguments,

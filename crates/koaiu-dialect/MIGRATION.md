@@ -1,6 +1,147 @@
-# Moving from koaiu-dialect 0.1 to 0.2
+# Migration guide
 
-This release replaces groups of helper functions by a few operations and has no deprecated forwarders. It also adds evidence that callers previously had to work out themselves. Read [Changed behavior](#changed-behavior) even if your code compiles. `koaiu-models` has [its own guide](../koaiu-models/MIGRATION.md). `koaiu-protocol` is unchanged.
+- [From 0.2 to 0.3](#from-02-to-03)
+- [From 0.1 to 0.2](#from-01-to-02)
+
+If you come from 0.1, begin with the older section. Its code already uses the names of 0.3.
+
+# From 0.2 to 0.3
+
+In 0.2 a whole reply was checked less than a collected stream. Some broken replies became answers. This release applies one rule to all forms of a reply, gives you a body for each refusal and makes sure that no two calls of a conversation share an ID.
+
+It needs `koaiu-protocol` 0.2, which changes [stored dialect names](../koaiu-protocol/MIGRATION.md). `koaiu-models` has no changes.
+
+## What the compiler reports
+
+| 0.2 | 0.3 |
+| --- | --- |
+| `json` and `json_value` return `DialectError` | They return `ReplyError`. The old error is inside `ReplyError::Conversion`. |
+| Items of `json_stream` have the error `DialectStreamError<E>` | `JsonStreamError<E>`, with `Source` and `Reply` |
+| A `match` on `DialectStreamError` covers all variants | Add a wildcard |
+| `Dialect::default()`, a complete `match` on `ReasoningEffort` | See the [protocol guide](../koaiu-protocol/MIGRATION.md) |
+| `pair.request(&body)` with a `&&Bytes` that is dereferenced for you | Pass a `&Bytes`. `request` now takes the same input as `request_with_options`. |
+
+`stream` and `frame_stream` return the type `ReplyStream<S>`, which you can name in a struct. It implements the same `Stream`.
+
+`Failure`, `FailureKind`, `ReplyError`, `CollectLimits` and `SourceOutcome` are also available at the root of the crate. The old paths still work.
+
+## Read a whole reply
+
+Before, an error only said that the conversion failed, and an answer could be incomplete:
+
+```rust,ignore
+// 0.2
+match reply.json(body) {
+    Ok(body) => (200, body),
+    // Also a provider error that arrived with a status of 200.
+    Err(error) => (502, my_error_body(&error.to_string())),
+}
+```
+
+Now the error says what went wrong, and `Failure` turns it into a status and a body in the client's format:
+
+```rust
+use bytes::Bytes;
+use koaiu_dialect::{Dialect, Failure, ResponseTranslator};
+
+fn finish(client: Dialect, reply: ResponseTranslator, body: Bytes) -> (u16, Bytes) {
+    match reply.json(body) {
+        Ok(body) => (200, body),
+        Err(error) => {
+            // `ReplyError::Truncated`, for example, may be worth another attempt.
+            let failure = Failure::from(error);
+            (failure.http_status(), failure.to_body(client))
+        }
+    }
+}
+```
+
+## Refuse a request
+
+In 0.2 there was no body for a request that could not be converted, or for a decision of your own:
+
+```rust,ignore
+// 0.2
+let error = pair.request(&body).unwrap_err();
+let body = json!({"error": {"type": "invalid_request_error", "message": error.to_string()}});
+```
+
+```rust
+use bytes::Bytes;
+use koaiu_dialect::{Dialect, DialectPair, Failure, FailureKind};
+
+let pair = DialectPair {
+    client: Dialect::GeminiGenerateContent,
+    upstream: Dialect::AnthropicMessages,
+};
+// This client carries the model in its URL, and nobody passed it on.
+let body = Bytes::from_static(br#"{"contents":[{"parts":[{"text":"hi"}]}]}"#);
+let error = pair.request(&body).unwrap_err();
+let refused = Failure::from_request_error(&error);
+assert_eq!(refused.http_status(), 400);
+assert!(refused.to_body(pair.client).starts_with(br#"{"error":"#));
+
+let late = Failure::new(FailureKind::Timeout, "The upstream did not answer in time.");
+assert_eq!(late.http_status(), 504);
+```
+
+The message names the field, but not the upstream you chose. For your log, use `error.diagnostic(client, upstream)`.
+
+## See how an asynchronous stream ended
+
+The items of `stream` did not show if the provider had finished. For that you had to use `chunks()` or read the output again. `ReplyStream` has the same facts as `ChunkOutput::outcome` and `SseChunkTranslator::failure`:
+
+```rust,ignore
+// 0.3, with the feature `async-stream`
+let mut stream = std::pin::pin!(reply.stream(source));
+while let Some(part) = stream.next().await {
+    deliver(part?).await;
+}
+if !stream.outcome().succeeded() {
+    log(stream.failure());
+}
+```
+
+[examples/stream.rs](examples/stream.rs) is a complete program.
+
+## Changed behavior
+
+| Situation | 0.2 | 0.3 |
+| --- | --- | --- |
+| Whole reply, other format, that does not say how it ended: `{}`, nothing, JSON that breaks off, a Chat choice without `finish_reason` | An empty body stayed empty. A Chat or Messages reply without a stop reason became a finished answer. Others were `UnexpectedShape` or `SemanticLoss`. | `ReplyError::Truncated` |
+| Whole reply, other format, that reports an error with a status of 200 | `UnexpectedShape`, or an answer with the error in it, by upstream | `ReplyError::Failed`, with the provider's failure and a body for the client |
+| `json_stream` above 128 MiB | `UnexpectedShape` | `ReplyError::TooLarge(ReplyLimit::JsonBytes)` |
+| Empty request body, other format | Sent as an empty body, and `model()` was `None` | `DialectError::InvalidJson`. `model()` is always known for another format. |
+| Optional list, text or switch of a request that is `null`, such as `"tools": null` | `InvalidJson` in most places | Counts as absent |
+| Upstream leaves out the ID of a call | A fixed name such as `call_legacy_0`, `call_unknown` or `toolu_0`, the same in each reply. A whole Responses reply lost the call. | The next `call_N` that the conversation does not have. See [below](#call-ids). |
+| Upstream gives a call an ID that another call of the conversation has | Passed on, except for GenerateContent | The later call gets the next free `call_N`. Two equal IDs in one Messages reply are an error, as before. |
+| Request history with the same ID in several turns | The IDs stayed. A Chat upstream got the last result for all of these calls. | Later calls get their own ID, together with their results |
+| Request history with two calls of one turn that share an ID, and results for them | Depended on the pair | Refused, with `UnresolvedHistory` at the result or `UnexpectedShape` |
+| Chat stream with `function_call` and an empty `tool_calls` list | The call was lost | The call is delivered |
+| Chat stream that sends a call in `tool_calls` and then again in `function_call` | `UnexpectedShape` | The repetition is ignored. The other order is still `UnexpectedShape`, because the client already has the first form. |
+| Chat history: a call was interrupted, and a `role: "function"` message answers a later call of the same function | The result went to the interrupted call, and the later call was left out | The result belongs to the latest turn that waits for this function |
+| Texts of errors | With Rust names such as `OpenAiResponses` | With the names from `Dialect::as_str`, and the field first. Test codes and paths, not texts. |
+
+### Call IDs
+
+The rule from 0.2 for GenerateContent now holds for all upstreams. A call keeps the ID it comes with, unless another call of the conversation has it. If it has none or a taken one, it gets the first free name of `call_0`, `call_1` and so on. The history in the request counts as part of the conversation. Whole, streamed and bridged replies give the same IDs.
+
+```text
+                    0.2                 0.3
+turn 1   function_call -> call_legacy_0    call_0
+turn 2   function_call -> call_legacy_0    call_1
+```
+
+What to do:
+
+- Do not look for the names `call_legacy_0`, `call_unknown` or `toolu_0` any longer.
+- Stored conversations can stay as they are. If an ID occurs in several turns, the conversion now separates them, and always in the same way. This works only for requests to another format. A same-format body is not touched.
+- If a stored turn has two calls with the same ID, which `call_unknown` could cause, the results in it cannot be assigned. Such a request is refused. Rename one of the calls and its result in your storage.
+- If you shorten a conversation before you send it, a new call can get the ID of one that you left out.
+- A `ResponsesRounds` conversation takes the IDs from the Chat body of each round. There is nothing to pass.
+# From 0.1 to 0.2
+
+This release replaces groups of helper functions by a few operations and has no deprecated forwarders. It also adds evidence that callers previously had to work out themselves. Read [Changed behavior](#changed-behavior-1) even if your code compiles. `koaiu-models` has [its own guide](../koaiu-models/MIGRATION.md). `koaiu-protocol` did not change in this release.
 
 ## Single functions
 
@@ -180,8 +321,6 @@ The kind is one value, so test the kinds you care about instead of combining pre
 
 Call IDs can therefore differ from 0.1 for the same reply. Treat them as opaque. If you store search text from Messages replies, read the items instead. A Responses history now holds a `web_search_call` where it held text, so `can_strip_optional_web_search` returns `false` for it, as it does for a Messages history with a search.
 
-An empty cross-format body still passes through as before. It has no model, so handle `RequestTranslation::model` returning `None` before you build a URL.
-
 GenerateContent clients carry the model in the URL. Pass it with `RequestOptions::with_model`. Same-format requests still pass through without a model and without being parsed.
 
 ## Added
@@ -202,11 +341,11 @@ GenerateContent clients carry the model in the URL. Pass it with `RequestOptions
 
 `request_with_options` and `request_value` accept `&Bytes`, a `Value`, a `RequestInput` or a `RequestReplay`. Calls with the types from 0.1 compile unchanged, except where a `&&Bytes` relied on automatic dereferencing.
 
-The first three return `None` for a body that passed through uninspected, which includes an empty one. That means unknown. Do not replace it with an empty list, which means that nothing was dropped.
+The first three return `None` for a same-format body, which passes through uninspected. That means unknown. Do not replace it with an empty list, which means that nothing was dropped.
 
 `ChunkOutput::error` keeps its meaning. It can still be empty when the provider fails or the connection closes early, depending on the format pair. Read `outcome` from `finish` to tell those cases from a completed reply. Same-format Messages and GenerateContent streams are not inspected and report `SourceOutcome::Unverified`. `Completed` means the provider ended the reply. It does not mean that usage was reported, so do not bill from it alone.
 
-`ResponseTranslator::json` still rejects Messages and Responses error bodies. Call `error` when the HTTP status is not a success.
+Call `error` when the HTTP status is not a success, not `json`.
 
 If you turned a converted stream into JSON by parsing it again, use `collect` instead. It reads the upstream once, and returns a typed `ReplyError` for a failed, truncated or oversized reply. `json_stream` is a different tool. It converts a JSON body that arrives in chunks into another JSON body.
 

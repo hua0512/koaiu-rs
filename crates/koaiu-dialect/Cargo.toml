@@ -1,20 +1,26 @@
 [package]
 name = "koaiu-dialect"
-version = "0.2.0"
-edition = "2024"
-rust-version = "1.101.0"
+version = "0.3.0"
+edition.workspace = true
+rust-version.workspace = true
 description = "Paired request, JSON response and streaming conversion for model APIs"
 readme = "README.md"
-license = "MIT"
-publish = false
+license.workspace = true
+repository.workspace = true
+keywords = ["llm", "openai", "anthropic", "gemini", "sse"]
+categories = ["encoding", "parser-implementations"]
+publish.workspace = true
 include = ["src/**", "examples/**", "README.md", "MIGRATION.md", "LICENSE"]
 
 [features]
 default = []
 async-stream = ["dep:futures-core", "dep:pin-project-lite", "dep:tokio"]
 
+[package.metadata.docs.rs]
+all-features = true
+
 [dependencies]
-koaiu-protocol = { version = "0.1.0", path = "../koaiu-protocol" }
+koaiu-protocol = { version = "0.2.0", path = "../koaiu-protocol" }
 koaiu-models = { version = "0.2.0", path = "../koaiu-models" }
 base64 = "0.23.1"
 bytes = "1.12.2"
