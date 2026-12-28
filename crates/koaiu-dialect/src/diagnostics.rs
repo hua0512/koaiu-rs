@@ -87,12 +87,16 @@ impl ConversionDiagnostic {
     }
 }
 
-/// A client control that did not reach a converted request.
+/// Something in the client's request that a converted request leaves out.
 ///
-/// Conversion rejects losses that change what a request means. The remaining
-/// preferences are omitted and reported here. The report covers request-level
+/// Conversion rejects unsupported controls that change what a request means.
+/// The remaining preferences are omitted and reported here, and so are tool
+/// calls and results of a broken history. The report covers request-level
 /// controls. It excludes options nested in tools or content blocks, values
 /// adjusted to a supported level and settings that only shape the reply.
+///
+/// Each kind of loss in the history has a count, and each call or result is
+/// in one of them. A result that was kept but had to move is a [`Repair`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum Omission {
@@ -102,6 +106,34 @@ pub enum Omission {
     /// Number of fields this version does not recognize. Their names are
     /// withheld because the client chooses them.
     Unrecognized(usize),
+    /// Number of tool calls without a result after them. Messages, Chat
+    /// Completions and GenerateContent require one for every call.
+    UnansweredCalls(usize),
+    /// Number of tool calls that have no name, or whose arguments are not
+    /// JSON and the upstream format is Chat Completions.
+    MalformedCalls(usize),
+    /// Number of tool results without a call before them. This includes the
+    /// results of malformed calls.
+    UnmatchedResults(usize),
+    /// Number of further results for calls that already had one. Messages gets
+    /// the first result of a call, and Chat Completions the last.
+    RepeatedResults(usize),
+}
+
+/// A change to the tool history that keeps it usable for the upstream.
+///
+/// Unlike with an [`Omission`], the call or result is still in the request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum Repair {
+    /// Number of tool results that moved back to their call, over a message
+    /// or later calls. The upstream format requires them there. In Chat
+    /// Completions and GenerateContent this includes text of the assistant
+    /// between two parallel calls.
+    MovedResults(usize),
+    /// Number of tool calls that had no result and got one that says so. See
+    /// [`RequestOptions::mark_unanswered_calls`](crate::RequestOptions::mark_unanswered_calls).
+    MarkedCalls(usize),
 }
 
 fn read_path<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {

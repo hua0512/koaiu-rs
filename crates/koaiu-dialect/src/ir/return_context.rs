@@ -170,7 +170,7 @@ impl CallIds {
 ///
 /// A result belongs to the latest turn that waits for its ID. If that turn has
 /// two calls with this ID, nothing tells which one is meant. The error is the
-/// path of such a result.
+/// path of such a result. An empty ID can repeat like any other.
 pub(crate) fn separate_repeated_calls(
     items: &mut [IrInputItem],
 ) -> std::result::Result<(), String> {
@@ -182,7 +182,7 @@ pub(crate) fn separate_repeated_calls(
 
     let mut seen = HashSet::new();
     let mut calls = items.iter().filter_map(|item| match item {
-        IrInputItem::ToolCall(call) if !call.call_id.is_empty() => Some(&call.call_id),
+        IrInputItem::ToolCall(call) => Some(&call.call_id),
         _ => None,
     });
     if calls.all(|id| seen.insert(id)) {
@@ -195,7 +195,7 @@ pub(crate) fn separate_repeated_calls(
     let mut is_answering = false;
     for item in items {
         match item {
-            IrInputItem::ToolCall(call) if !call.call_id.is_empty() => {
+            IrInputItem::ToolCall(call) => {
                 if std::mem::take(&mut is_answering) {
                     turn += 1;
                 }

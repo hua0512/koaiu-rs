@@ -14,7 +14,7 @@ use crate::{
         IrReasoningItem, IrReasoningReplay, IrRequest, IrRole, IrSampling, IrThinkingMode,
         IrThinkingRequest, IrTool, IrToolArguments, IrToolCall, IrToolCallKind, IrToolChoice,
         IrToolKind, IrToolResult, IrToolResultContent, IrToolSelector, IrWebSearch, RequestOptions,
-        TOOL_ERROR_PREFIX, TOOL_SEARCH_PROXY_NAME,
+        TOOL_ERROR_PREFIX, TOOL_SEARCH_PROXY_NAME, tool_history::ToolHistory,
     },
 };
 pub(crate) fn decode_request(
@@ -54,6 +54,7 @@ pub(crate) fn decode_request(
     let mut legacy_calls = HashMap::<String, Vec<(usize, VecDeque<String>)>>::new();
     let mut next_legacy_id = 0_u64;
     let mut turn = 0_usize;
+    let mut tool_history = ToolHistory::default();
 
     let mut items = Vec::new();
     for (msg_idx, message) in req.messages.into_iter().enumerate() {
@@ -134,6 +135,8 @@ pub(crate) fn decode_request(
                         pending_calls.add(tc.call_id.clone(), tc.kind);
                         pending_batch.push_back((tc.call_id.clone(), synthesized));
                         items.push(IrInputItem::ToolCall(tc));
+                    } else {
+                        tool_history.malformed_calls += 1;
                     }
                 }
                 if let Some(call) = message.function_call {
@@ -156,6 +159,8 @@ pub(crate) fn decode_request(
                         }
                         pending_calls.add(call_id, tc.kind);
                         items.push(IrInputItem::ToolCall(tc));
+                    } else {
+                        tool_history.malformed_calls += 1;
                     }
                 }
             }
@@ -352,6 +357,7 @@ pub(crate) fn decode_request(
         },
         web_search,
         requested,
+        tool_history,
     })
 }
 

@@ -53,8 +53,10 @@
 //! Reasoning replay, Responses metadata repair and optional Chat normalization
 //! can rewrite a native body. Converting between formats can discard optional
 //! fields and orphaned tool results, and gives each call that has no ID of its
-//! own the next free `call_N`. [`RequestTranslation::omissions`] lists
-//! the request controls that were not carried. Strict defaults reject unrepresentable
+//! own the next free `call_N`. [`RequestTranslation::omissions`] lists the
+//! request controls that were not carried and counts the calls and results of
+//! a broken history that were not. [`RequestTranslation::repairs`] counts those
+//! that were kept in another way. Strict defaults reject unrepresentable
 //! tool schemas and opaque replay material. See [`RequestOptions`] and
 //! [`ResponseOptions`] for explicit opt-ins. [`decisions`] handles structured Decisions separately.
 //!

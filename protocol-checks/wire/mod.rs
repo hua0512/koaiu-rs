@@ -282,7 +282,7 @@ pub fn whole(dialect: Dialect, reply: &Reply) -> Value {
 }
 
 /// Equivalent ways for a provider to send the same reply.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Shape {
     /// Deltas of this many characters. Consecutive calls take turns.
     Deltas(usize),

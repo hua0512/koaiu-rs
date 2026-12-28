@@ -11,7 +11,7 @@ use crate::{
     ir::{
         IrExtraControls, IrOpenAiControls, IrOutputFormat, IrRequest, IrSampling, IrSystemBlock,
         IrThinkingMode, IrThinkingRequest, IrTool, IrToolCallKind, IrToolChoice, IrToolKind,
-        IrToolSelector, IrWebSearch, value_nonempty as nonempty,
+        IrToolSelector, IrWebSearch, tool_history::ToolHistory, value_nonempty as nonempty,
     },
 };
 
@@ -58,7 +58,8 @@ pub(crate) fn decode_request(body: crate::translate::RequestInput<'_>) -> Result
     let system = req.system.map(decode_system).unwrap_or_default();
 
     let mut config_effort_override: Option<String> = None;
-    let items = decode_messages(req.messages, &mut config_effort_override)?;
+    let mut tool_history = ToolHistory::default();
+    let items = decode_messages(req.messages, &mut config_effort_override, &mut tool_history)?;
 
     let output_config = req.extra.get("output_config");
     let mut thinking = decode_thinking(req.thinking.as_ref(), output_config);
@@ -135,6 +136,7 @@ pub(crate) fn decode_request(body: crate::translate::RequestInput<'_>) -> Result
         extra_controls,
         web_search,
         requested,
+        tool_history,
     })
 }
 

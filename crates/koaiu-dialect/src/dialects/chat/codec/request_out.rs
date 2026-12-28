@@ -1,7 +1,5 @@
 //! Neutral IR → OpenAI Chat Completions request encoder.
 
-use std::collections::{HashMap, HashSet};
-
 use serde_json::{Map, Value, json};
 
 use crate::{
@@ -16,6 +14,7 @@ use crate::{
         IrToolCallKind, IrToolResultContent, ReturnContext, TOOL_ERROR_PREFIX,
         flatten_namespace_tool_name, sanitize_chat_tool_id,
         tool_catalog::{LoweredToolKind, ResolvedToolChoice, ToolCatalog},
+        tool_history::{ToolCalls, ToolHistory},
     },
     tools::output_media::{
         ToolOutputImagePlan, extract_tool_output_images, tool_output_image_call_marker,
@@ -23,7 +22,6 @@ use crate::{
 };
 
 use super::{merge_reasoning_details, non_empty_arguments};
-type ToolOutputImages = HashMap<String, Vec<Value>>;
 
 #[derive(Default)]
 struct ReasoningReplay {
@@ -69,7 +67,11 @@ impl ReasoningReplay {
     }
 }
 
-pub(crate) fn encode_request(ir: IrRequest, return_context: &mut ReturnContext) -> Result<Request> {
+pub(crate) fn encode_request(
+    ir: IrRequest,
+    return_context: &mut ReturnContext,
+    history: &mut ToolHistory,
+) -> Result<Request> {
     let catalog = ToolCatalog::lower(&ir, false, return_context)?;
     let (allowed_filter, resolved_choice) = catalog.resolve_choice(
         ir.tool_choice.as_ref(),
@@ -133,10 +135,8 @@ pub(crate) fn encode_request(ir: IrRequest, return_context: &mut ReturnContext) 
         }
     }
 
-    let mut tool_output_images = ToolOutputImages::new();
+    let mut replies = ToolCalls::new();
     let mut reasoning = ReasoningReplay::default();
-    let mut invalid_call_ids = HashSet::new();
-    let mut invalid_empty_call_outputs = 0_usize;
 
     for item in ir.items {
         match item {
@@ -158,13 +158,7 @@ pub(crate) fn encode_request(ir: IrRequest, return_context: &mut ReturnContext) 
                         if call.kind == IrToolCallKind::Function
                             && serde_json::from_str::<Value>(&non_empty).is_err()
                         {
-                            if call.call_id.is_empty() {
-                                invalid_empty_call_outputs =
-                                    invalid_empty_call_outputs.saturating_add(1);
-                            } else {
-                                invalid_call_ids.insert(call.call_id);
-                            }
-                            reasoning.pending = None;
+                            history.malformed_calls += 1;
                             continue;
                         }
                         non_empty
@@ -199,37 +193,30 @@ pub(crate) fn encode_request(ir: IrRequest, return_context: &mut ReturnContext) 
                     message.tool_calls.push(chat_call);
                     messages.push(message);
                 }
+                replies.add(call.call_id, messages.len() - 1);
             }
             IrInputItem::ToolResult(result) => {
-                if (result.call_id.is_empty() && invalid_empty_call_outputs > 0)
-                    || invalid_call_ids.contains(&result.call_id)
-                {
-                    if result.call_id.is_empty() {
-                        invalid_empty_call_outputs = invalid_empty_call_outputs.saturating_sub(1);
-                    }
-                    reasoning.pending = None;
+                let Some((message, reply)) = replies.answer(&result.call_id) else {
+                    history.unmatched_results += 1;
                     continue;
-                }
-                let call_id = sanitize_chat_tool_id(&result.call_id);
+                };
                 let output_value = tool_result_to_value(result.content, result.is_error);
                 let ToolOutputImagePlan {
                     tool_content,
                     image_parts,
                 } = extract_tool_output_images(output_value);
-                if image_parts.is_empty() {
-                    tool_output_images.remove(&call_id);
-                } else {
-                    tool_output_images.insert(call_id.clone(), image_parts);
-                }
-                messages.push(Message {
-                    role: "tool".to_owned(),
-                    content: Some(ChatContent::Text(tool_content)),
-                    reasoning_content: None,
-                    tool_calls: Vec::new(),
-                    tool_call_id: Some(call_id),
-                    function_call: None,
-                    extra: Map::new(),
+                // The last result counts, with its own text and images.
+                let previous = reply.replace(ToolReply {
+                    id: sanitize_chat_tool_id(&result.call_id),
+                    content: tool_content,
+                    images: image_parts,
+                    is_moved: messages[message + 1..].iter().any(|m| m.role != "tool"),
                 });
+                history.repeated_results += usize::from(previous.is_some());
+                // The next call starts another message.
+                if messages.last().is_some_and(|last| last.role == "assistant") {
+                    messages.push(chat_message("tool", None));
+                }
             }
             IrInputItem::Message {
                 role,
@@ -256,7 +243,7 @@ pub(crate) fn encode_request(ir: IrRequest, return_context: &mut ReturnContext) 
         }
     }
 
-    let messages = normalize_chat_messages(messages, tool_output_images);
+    let messages = attach_tool_replies(messages, replies, history);
 
     let reasoning_effort = ir.thinking.as_ref().and_then(thinking_to_chat_effort);
 
@@ -671,86 +658,57 @@ fn chat_message(role: &str, content: Option<ChatContent>) -> Message {
     }
 }
 
-fn normalize_chat_messages(
+/// The result of a call. Its images follow in a message of the user, because
+/// the result itself can only be text.
+struct ToolReply {
+    id: String,
+    content: String,
+    images: Vec<Value>,
+    is_moved: bool,
+}
+
+/// Put the results of each message directly after it, as this format requires,
+/// and leave out calls without one.
+fn attach_tool_replies(
     messages: Vec<Message>,
-    tool_output_images: ToolOutputImages,
+    mut replies: ToolCalls<ToolReply>,
+    history: &mut ToolHistory,
 ) -> Vec<Message> {
-    struct ToolReply {
-        message: Message,
-        image_parts: Vec<Value>,
-    }
-
-    let mut replies: HashMap<String, ToolReply> = HashMap::new();
-    for message in &messages {
-        if message.role == "tool"
-            && let Some(id) = &message.tool_call_id
-        {
-            replies.insert(
-                id.clone(),
-                ToolReply {
-                    message: message.clone(),
-                    image_parts: Vec::new(),
-                },
-            );
-        }
-    }
-    for (id, image_parts) in tool_output_images {
-        if let Some(reply) = replies.get_mut(&id) {
-            reply.image_parts = image_parts;
-        }
-    }
-
     let mut out = Vec::with_capacity(messages.len());
-    for mut message in messages {
+    for (index, mut message) in messages.into_iter().enumerate() {
         if message.role == "tool" {
-            if message.tool_call_id.is_none() {
-                out.push(message);
-            }
+            // It only separated two messages of the assistant.
             continue;
         }
-
         if message.tool_calls.is_empty() {
             out.push(message);
             continue;
         }
-
-        let mut kept_calls = Vec::new();
-        let mut kept_replies = Vec::new();
-        let mut reply_image_parts = Vec::new();
-        for call in message.tool_calls {
-            let Some(id) = call.get("id").and_then(Value::as_str).map(str::to_owned) else {
+        let calls = std::mem::take(&mut message.tool_calls);
+        let mut results = Vec::with_capacity(calls.len());
+        let mut images = Vec::new();
+        for (call, reply) in calls.into_iter().zip(replies.take(index)) {
+            let Some(reply) = reply else {
+                history.unanswered_calls += 1;
                 continue;
             };
-            let Some(reply) = replies.get(&id) else {
-                continue;
-            };
-            kept_calls.push(call);
-            kept_replies.push(reply.message.clone());
-            if !reply.image_parts.is_empty() {
-                reply_image_parts.push(tool_output_image_call_marker(&id));
-                reply_image_parts.extend(reply.image_parts.iter().cloned());
+            history.moved_results += usize::from(reply.is_moved);
+            if !reply.images.is_empty() {
+                images.push(tool_output_image_call_marker(&reply.id));
+                images.extend(reply.images);
             }
+            let mut result = chat_message("tool", Some(ChatContent::Text(reply.content)));
+            result.tool_call_id = Some(reply.id);
+            results.push(result);
+            message.tool_calls.push(call);
         }
-
-        if kept_calls.is_empty() {
-            if !message
-                .content
-                .as_ref()
-                .is_none_or(|content| content.text().trim().is_empty())
-            {
-                message.tool_calls = Vec::new();
-                out.push(message);
-            }
-            continue;
+        let content = message.content.as_ref();
+        if !results.is_empty() || content.is_some_and(|content| !content.text().trim().is_empty()) {
+            out.push(message);
         }
-        message.tool_calls = kept_calls;
-        out.push(message);
-        out.extend(kept_replies);
-        if !reply_image_parts.is_empty() {
-            out.push(chat_message(
-                "user",
-                Some(ChatContent::Parts(reply_image_parts)),
-            ));
+        out.extend(results);
+        if !images.is_empty() {
+            out.push(chat_message("user", Some(ChatContent::Parts(images))));
         }
     }
     out

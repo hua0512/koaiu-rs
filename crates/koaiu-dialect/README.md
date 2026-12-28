@@ -11,7 +11,7 @@ Create a `DialectPair` with the client's format and the upstream format. Call `p
 
 Consume the reply with `json(bytes)` for a complete response or `chunks()` for incremental SSE. `json` returns a `ReplyError` if a body in another format reports a failure, does not say how the reply ended or cannot be converted. It never turns such a body into an answer. For a parsed object use `request_value(value, &options)` and `json_value(value)`. Pass `ResponseOptions::default().with_created_at(seconds)` to `reply.with_options(...)` to supply a timestamp when the upstream omits it. An explicit upstream timestamp takes precedence.
 
-Before sending, `model()` and `is_streaming()` give the effective values, which GenerateContent needs for its URL. `omissions()` lists request controls the upstream format or model did not accept, such as `/seed`. All three return `None` for a request that keeps its format, because it passes through uninspected. That means unknown. For a request that changes its format the model is always known.
+Before sending, `model()` and `is_streaming()` give the effective values, which GenerateContent needs for its URL. `omissions()` lists request controls the upstream format or model did not accept, such as `/seed`. It also counts tool calls and results that were left out, and `repairs()` counts those that were kept in another way. [Broken tool histories](#broken-tool-histories) explains both. All four return `None` for a request that keeps its format, because it passes through uninspected. That means unknown. For a request that changes its format the model is always known.
 
 ### When the client gets no answer
 
@@ -81,6 +81,43 @@ Chat has no field for the signature of a Gemini call, so the call ID carries it,
 `clean` returns `UnrecoverableHistory` and changes nothing if state from another issuer cannot be removed safely. `reason()` is `Compaction` for a Responses compaction without a readable summary, and `UnresolvedId` for a signed ID whose call or item is missing or not certain. `material()` names the state. Route such a request to the issuer or reject it.
 
 For requests that refer to stored Gemini signatures, look up `gemini_signature_keys` and pass the result both to `ReplayTrust::with_gemini_signatures` and to `RequestOptions::with_resolved_gemini_signatures`. `drop_item_ids` is a separate choice for Responses items whose IDs belong to another account.
+
+### Broken tool histories
+
+A user can go on before a tool has answered, and a client can lose or repeat a result. Messages, Chat Completions and GenerateContent accept no such history. They require one result for every call, directly after it. A request that is converted to one of them is brought into this form, and it reports how:
+
+| In the history | What the upstream gets | Report |
+| --- | --- | --- |
+| A result comes after another message or a later call | The result, directly after its call | `Repair::MovedResults` |
+| A call has no result | Nothing. With `mark_unanswered_calls`, Messages gets the call and an error result | `Omission::UnansweredCalls` or `Repair::MarkedCalls` |
+| A result has no call before it | Nothing. GenerateContent: refused | `Omission::UnmatchedResults` |
+| A call has several results | Messages the first, Chat Completions the last. GenerateContent: refused | `Omission::RepeatedResults` |
+| The arguments of a call are not JSON | Chat Completions neither the call nor its result. The other two: refused | `Omission::MalformedCalls` and `UnmatchedResults` |
+
+```rust
+use koaiu_dialect::{Dialect, DialectPair, RequestOptions, diagnostics::Repair};
+use serde_json::json;
+
+let pair = DialectPair {
+    client: Dialect::OpenAiResponses,
+    upstream: Dialect::AnthropicMessages,
+};
+let options = RequestOptions::default().mark_unanswered_calls();
+let sent = pair.request_with_options(json!({"model":"m","input":[
+    {"type":"function_call","call_id":"c1","name":"clock","arguments":"{}"},
+    {"role":"user","content":"Never mind."}]}), &options)?;
+assert_eq!(sent.repairs(), Some(&[Repair::MarkedCalls(1)][..]));
+# Ok::<(), koaiu_dialect::DialectError>(())
+```
+
+`mark_unanswered_calls` applies only to requests that are converted to Messages. The error has a fixed text. It says that the conversation has no result for the call and that it is not known whether the tool ran. The tool may have done its work, so this is no reason to run it again.
+
+- A result never answers a later call. One without a call is not sent as text either, because nobody asked for what it says.
+- The reports contain counts and no names, IDs or contents. Each converted request has its own, so an attempt with another upstream starts again from the client's bytes.
+- `Some(&[])` means that nothing was left out or repaired. Responses accepts all of the histories above, so they are sent there as they are.
+- A call without a name and a result without an ID cannot be read. They count as `MalformedCalls` and `UnmatchedResults` for every upstream.
+- After a repair or an omission, the last message can be one of the assistant. Check this if your upstream needs one of the user there.
+- Two calls of one turn with the same ID and a result for it are refused for every upstream. In a Responses request, an empty ID is one that can repeat. A result from a Chat Completions client that matches no open call is refused as well.
 
 ### Models that the name does not describe
 
@@ -157,7 +194,7 @@ Items are copied as they are, in their order. Instructions, tools and all other 
 
 `apply` uses the history up and moves its items. Clone it if several requests can continue the same response. Who may continue a response, and for how long, is up to you.
 
-See the [round trip and typed failure](examples/round_trip.rs), [host with a failing upstream](examples/host.rs), [bridge between SSE and JSON](examples/bridge.rs), [two accounts with their own history](examples/attempts.rs), [ledger](examples/usage.rs), [conversation without stored responses](examples/history.rs) and [asynchronous stream](examples/stream.rs) examples. A [whole small gateway](https://github.com/hua0512/koaiu-rs/blob/main/standalone/src/main.rs) uses them together.
+See the [round trip and typed failure](examples/round_trip.rs), [host with a failing upstream](examples/host.rs), [bridge between SSE and JSON](examples/bridge.rs), [two accounts with their own history](examples/attempts.rs), [interrupted conversation](examples/interrupted.rs), [ledger](examples/usage.rs), [conversation without stored responses](examples/history.rs) and [asynchronous stream](examples/stream.rs) examples. A [whole small gateway](https://github.com/hua0512/koaiu-rs/blob/main/standalone/src/main.rs) uses them together.
 
 ## Text conversion
 
@@ -178,7 +215,7 @@ Other identifiers, including speech, transcription, realtime, video and standalo
 
 - An unchanged native body shares its original `Bytes`, preserving unknown fields, key order and number spelling. Native reasoning restoration, Responses metadata or terminal repair, and requested Chat normalization can rewrite bodies.
 - Cross-format conversion needs a model. `with_model` takes precedence over the body and supplies the one a GenerateContent client carries in its URL. Without either, the request is rejected at `/model`. Same-format requests have no such requirement.
-- Cross-format mapping can omit optional presentation fields and reorder content blocks. `omissions()` covers request-level controls only. It does not list options nested in tools or content, or values adjusted to a supported level. An unmatched Responses tool result is omitted for Chat and Messages. GenerateContent rejects it. A hosted tool that the destination cannot execute is rejected before sending.
+- Cross-format mapping can omit optional presentation fields and reorder content blocks. Of the controls, `omissions()` covers those of the request only. It does not list options nested in tools or content, or values adjusted to a supported level. A hosted tool that the destination cannot execute is rejected before sending.
 - Citation positions count in the text that the client receives, also if it joins several parts. They are characters, or bytes for GenerateContent. A position that is not known is left out. A Messages reply cites only next to a search it contains, and a Messages stream only while that text is still open. Other sources follow the text as links. Source types other than URLs do not reach Chat clients.
 - The query and the results of a search are not added to the text of an answer. Responses clients get `web_search_call` items, Messages clients search blocks and GenerateContent clients `groundingMetadata`. A Chat reply has no field for a search. Chat clients get the cited sources as annotations, but neither the query nor other results.
 - Of a Messages search, other formats get the query and the URLs of the results. Encrypted contents, page ages and error codes are lost, for Responses clients the titles as well. A search that failed, or whose result is not in the reply, has the status `failed` in Responses and looks like one without results in GenerateContent. Other server tools of a Messages upstream, such as page fetches and code execution, are left out.

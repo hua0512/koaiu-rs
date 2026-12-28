@@ -9,18 +9,25 @@ use crate::{
     ir::{
         IrContentPart, IrInputItem, IrMedia, IrMediaKind, IrMediaSource, IrNativeHistoryKind,
         IrReasoningItem, IrRole, IrToolArguments, IrToolCall, IrToolCallKind, IrToolResult,
-        IrToolResultContent, value_nonempty as nonempty,
+        IrToolResultContent, tool_history::ToolHistory, value_nonempty as nonempty,
     },
 };
 pub(super) fn decode_messages(
     messages: Vec<anthropic::Message>,
     config_effort_override: &mut Option<String>,
+    history: &mut ToolHistory,
 ) -> Result<Vec<IrInputItem>> {
     let mut items = Vec::new();
     for (msg_idx, message) in messages.into_iter().enumerate() {
         let msg_path = format!("/messages/{msg_idx}");
         let mut blocks = message.content.into_blocks();
         anthropic::types::check_tool_blocks(&mut blocks)?;
+        // Without the ID of a call, a result has no other form either.
+        let is_unmatched = |block: &&ContentBlock| {
+            matches!(block, ContentBlock::Unknown(raw)
+                if raw.get("type").and_then(Value::as_str) == Some("tool_result"))
+        };
+        history.unmatched_results += blocks.iter().filter(is_unmatched).count();
         if message.role == "user" {
             decode_user_blocks(blocks, &msg_path, &mut items, config_effort_override)?;
         } else if message.role == "assistant" {

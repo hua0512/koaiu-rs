@@ -11,6 +11,7 @@ pub(crate) mod reply;
 pub(crate) mod return_context;
 pub(crate) mod stream;
 pub(crate) mod tool_catalog;
+pub(crate) mod tool_history;
 pub(crate) mod validate;
 
 use std::collections::HashMap;
@@ -60,6 +61,7 @@ enum ReasoningLoss {
 pub struct RequestOptions {
     pub(crate) native_gemini_tool_media: bool,
     pub(crate) emulate_stop_sequences: bool,
+    pub(crate) mark_unanswered_calls: bool,
     pub(crate) model_override: Option<String>,
     pub(crate) stream_override: Option<bool>,
     pub(crate) auto_anthropic_cache_control: bool,
@@ -75,6 +77,7 @@ impl Default for RequestOptions {
         Self {
             native_gemini_tool_media: true,
             emulate_stop_sequences: false,
+            mark_unanswered_calls: false,
             model_override: None,
             stream_override: None,
             auto_anthropic_cache_control: false,
@@ -124,6 +127,48 @@ impl RequestOptions {
     #[must_use]
     pub fn emulate_stop_sequences(mut self) -> Self {
         self.emulate_stop_sequences = true;
+        self
+    }
+
+    /// Keep tool calls that have no result in the history, and answer each
+    /// with an error result. This applies only to requests that are converted
+    /// to Messages.
+    ///
+    /// Messages requires a result for every call, so by default a call without
+    /// one is left out. The error has a fixed text. It says that the result is
+    /// missing and that it is not known whether the tool ran. The tool can
+    /// already have done its work, so this is no sign that it is safe to run
+    /// it again.
+    /// [`RequestTranslation::repairs`](crate::RequestTranslation::repairs)
+    /// counts these calls.
+    ///
+    /// ```
+    /// use koaiu_dialect::{
+    ///     Dialect, DialectPair, RequestOptions, diagnostics::{Omission, Repair},
+    /// };
+    /// use serde_json::json;
+    ///
+    /// let pair = DialectPair {
+    ///     client: Dialect::OpenAiResponses,
+    ///     upstream: Dialect::AnthropicMessages,
+    /// };
+    /// // The user went on before the tool answered.
+    /// let body = json!({"model":"m","input":[
+    ///     {"type":"function_call","call_id":"c1","name":"clock","arguments":"{}"},
+    ///     {"role":"user","content":"Never mind."}]});
+    ///
+    /// let sent = pair.request(body.clone())?;
+    /// assert_eq!(sent.omissions(), Some(&[Omission::UnansweredCalls(1)][..]));
+    ///
+    /// let options = RequestOptions::default().mark_unanswered_calls();
+    /// let sent = pair.request_with_options(body, &options)?;
+    /// assert_eq!(sent.omissions(), Some(&[][..]));
+    /// assert_eq!(sent.repairs(), Some(&[Repair::MarkedCalls(1)][..]));
+    /// # Ok::<(), koaiu_dialect::DialectError>(())
+    /// ```
+    #[must_use]
+    pub fn mark_unanswered_calls(mut self) -> Self {
+        self.mark_unanswered_calls = true;
         self
     }
 
@@ -212,6 +257,8 @@ pub(crate) struct IrRequest {
     pub web_search: Option<IrWebSearch>,
     /// Controls set by the client, listed before any of them are adapted.
     pub requested: controls::RequestedControls,
+    /// Calls and results that the decoder could not read.
+    pub tool_history: tool_history::ToolHistory,
 }
 
 /// Present only when the decoded request declared at least one web search tool.

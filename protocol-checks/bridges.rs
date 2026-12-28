@@ -399,6 +399,62 @@ fn malformed_arguments_of_a_finished_call_have_no_object_form() {
     }
 }
 
+/// A Messages tool block can start with input. Deltas are the whole input and
+/// replace it, also if the reply ends inside of them. Empty ones say nothing.
+#[test]
+fn deltas_replace_the_input_that_a_tool_block_starts_with() {
+    let paris = r#"{"city":"Paris","day":2}"#;
+    let calls = [
+        call("c1", "tides", paris),
+        call("c2", "tides", r#"{"city":"Oslo"}"#),
+    ];
+    let cut = [text("One moment."), call("c1", "tides", r#"{"city":"Par"#)];
+    for (sent, shape) in [
+        (reply(calls.clone(), Stop::Tools), Shape::Deltas(4)),
+        (reply(calls.clone(), Stop::Tools), Shape::Deltas(usize::MAX)),
+        (reply(cut, Stop::Length), Shape::Deltas(4)),
+        // Only here the block starts with the input that counts.
+        (reply(calls.clone(), Stop::Tools), Shape::Eager),
+        (reply(calls, Stop::Length), Shape::Eager),
+    ] {
+        let mut wire = Vec::new();
+        for mut event in events(MESSAGES, &sent, shape) {
+            let is_call = event["content_block"]["type"] == "tool_use";
+            let index = event["index"].clone();
+            if is_call && shape != Shape::Eager {
+                event["content_block"]["input"] = json!({"city":"Rome","hour":7});
+            }
+            wire.push(event);
+            if is_call {
+                wire.push(json!({"type":"content_block_delta","index":index,
+                    "delta":{"type":"input_json_delta","partial_json":""}}));
+            }
+        }
+        for spelling in SPELLINGS {
+            let wire = sse(&wire, spelling);
+            for client in TEXT {
+                let pair = DialectPair {
+                    client,
+                    upstream: MESSAGES,
+                };
+                let context = format!("{client:?} {shape:?} {spelling:?} {sent:?}");
+                let body = collect_all_widths(pair, &wire, AMPLE, &context).reply(&context);
+                let seen = normal(read_whole(client, &body));
+                assert_eq!(seen, expected(collected(pair), &sent), "{context} {body}");
+
+                let run = convert_all_widths(pair, &wire, &context);
+                if client == MESSAGES {
+                    assert_native(client, &run.out, &wire);
+                    continue;
+                }
+                assert_eq!(run.error, None, "{context}");
+                let seen = normal(read_stream(client, run.out.as_bytes()));
+                assert_eq!(seen, expected(streamed(pair), &sent), "{context}");
+            }
+        }
+    }
+}
+
 /// Fields that the library does not know, exactly as each provider sends them.
 #[test]
 fn native_bridges_keep_unknown_fields() {

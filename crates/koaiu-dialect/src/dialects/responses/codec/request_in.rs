@@ -13,7 +13,7 @@ use crate::{
         IrContentPart, IrCustomToolFormat, IrExtraControls, IrInputItem, IrOpenAiControls,
         IrOutputFormat, IrRequest, IrRole, IrSampling, IrSystemBlock, IrThinkingMode,
         IrThinkingRequest, IrTool, IrToolCallKind, IrToolChoice, IrToolKind, IrToolSelector,
-        IrWebSearch, TOOL_SEARCH_PROXY_NAME, value_nonempty as nonempty,
+        IrWebSearch, TOOL_SEARCH_PROXY_NAME, tool_history::ToolHistory, value_nonempty as nonempty,
     },
 };
 
@@ -279,6 +279,7 @@ pub(crate) fn decode_request(
         extra_controls,
         web_search,
         requested,
+        tool_history: ToolHistory::default(),
     })
 }
 

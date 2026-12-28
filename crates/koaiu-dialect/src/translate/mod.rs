@@ -18,7 +18,7 @@ use serde_json::Value;
 
 use crate::{
     Dialect,
-    diagnostics::{ConversionCode, ConversionDiagnostic, Omission},
+    diagnostics::{ConversionCode, ConversionDiagnostic, Omission, Repair},
     dialects,
     error::{DialectError, Result},
     ir::{
@@ -293,6 +293,7 @@ struct RequestFacts {
     model: String,
     stream: Option<bool>,
     omissions: Vec<Omission>,
+    repairs: Vec<Repair>,
 }
 
 impl<B> RequestTranslation<B> {
@@ -323,9 +324,11 @@ impl<B> RequestTranslation<B> {
         self.facts.as_ref().and_then(|facts| facts.stream)
     }
 
-    /// Request controls the upstream format or model did not accept.
+    /// Request controls the upstream format or model did not accept, and tool
+    /// calls and results that could not be carried because the history is
+    /// broken.
     ///
-    /// `Some` with an empty slice means every control in the scope of
+    /// `Some` with an empty slice means everything in the scope of
     /// [`Omission`] was carried. `None` means the body passed through
     /// uninspected, so nothing is known about it.
     ///
@@ -348,6 +351,33 @@ impl<B> RequestTranslation<B> {
     #[must_use]
     pub fn omissions(&self) -> Option<&[Omission]> {
         self.facts.as_ref().map(|facts| facts.omissions.as_slice())
+    }
+
+    /// Changes that kept calls and results of a broken tool history.
+    ///
+    /// `Some` with an empty slice means that no [`Repair`] was made. `None`
+    /// means the body passed through uninspected, as for [`Self::omissions`].
+    ///
+    /// ```
+    /// use koaiu_dialect::{Dialect, DialectPair, diagnostics::{Omission, Repair}};
+    /// use serde_json::json;
+    ///
+    /// let pair = DialectPair {
+    ///     client: Dialect::OpenAiResponses,
+    ///     upstream: Dialect::AnthropicMessages,
+    /// };
+    /// let sent = pair.request(json!({"model":"m","input":[
+    ///     {"type":"function_call","call_id":"c1","name":"clock","arguments":"{}"},
+    ///     {"role":"user","content":"Hurry up."},
+    ///     {"type":"function_call_output","call_id":"c1","output":"noon"},
+    ///     {"type":"function_call_output","call_id":"c2","output":"rain"}]}))?;
+    /// assert_eq!(sent.repairs(), Some(&[Repair::MovedResults(1)][..]));
+    /// assert_eq!(sent.omissions(), Some(&[Omission::UnmatchedResults(1)][..]));
+    /// # Ok::<(), koaiu_dialect::DialectError>(())
+    /// ```
+    #[must_use]
+    pub fn repairs(&self) -> Option<&[Repair]> {
+        self.facts.as_ref().map(|facts| facts.repairs.as_slice())
     }
 
     /// Transfer the body and its paired reply to the caller.
@@ -473,8 +503,10 @@ fn translate_request<B: RequestOutput>(
             .stream
             .or((from != Dialect::GeminiGenerateContent).then_some(false)),
         omissions: Vec::new(),
+        repairs: Vec::new(),
     };
     let mut requested = std::mem::take(&mut ir.requested);
+    let mut history = std::mem::take(&mut ir.tool_history);
     if options.model_facts.reasoning == Some(false) {
         ir.thinking = None;
         requested.reasoning_is_off();
@@ -492,22 +524,30 @@ fn translate_request<B: RequestOutput>(
             B::encode(out)
         }
         Dialect::AnthropicMessages => {
-            let out = dialects::anthropic::codec::encode_request(ir, options, return_context)?;
+            let out = dialects::anthropic::codec::encode_request(
+                ir,
+                options,
+                return_context,
+                &mut history,
+            )?;
             finish(&out);
             B::encode(out)
         }
         Dialect::OpenAiChatCompletions => {
-            let out = dialects::chat::codec::encode_request(ir, return_context)?;
+            let out = dialects::chat::codec::encode_request(ir, return_context, &mut history)?;
             finish(&out);
             B::encode(out)
         }
         Dialect::GeminiGenerateContent => {
-            let out = dialects::gemini::codec::encode_request(ir, options, return_context)?;
+            let out =
+                dialects::gemini::codec::encode_request(ir, options, return_context, &mut history)?;
             finish(&out);
             B::encode(out)
         }
         _ => Err(DialectError::UnsupportedPair { from, to }),
     }?;
+    facts.omissions.extend(history.omissions());
+    facts.repairs.extend(history.repairs());
     Ok((body, facts))
 }
 

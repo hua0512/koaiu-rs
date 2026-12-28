@@ -35,7 +35,7 @@ The package `protocol-checks` tests the public API and nothing else. All data is
 | [bridges.rs](protocol-checks/bridges.rs) | The same for replies that change between SSE and JSON |
 | [citations.rs](protocol-checks/citations.rs) | Quotes read back through their positions |
 | [rounds.rs](protocol-checks/rounds.rs) | Conversations of several turns, with upstreams that leave out or repeat call IDs |
-| [translation.rs](protocol-checks/translation.rs) | Reported omissions, the required model, stream outcomes and errors for each pair |
+| [translation.rs](protocol-checks/translation.rs) | Reported omissions and repairs, broken tool histories, the required model, stream outcomes and errors for each pair |
 | [replay.rs](protocol-checks/replay.rs), [signed_ids.rs](protocol-checks/signed_ids.rs) | What a host checks in the history |
 | [terminal.rs](protocol-checks/terminal.rs) | How failures and ends of replies are read |
 | [usage.rs](protocol-checks/usage.rs) | Token counts of native replies, and what makes them doubtful |

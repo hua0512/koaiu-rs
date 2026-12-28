@@ -1,7 +1,5 @@
 //! Neutral IR → Anthropic Messages request encoder.
 
-use std::collections::{HashMap, VecDeque};
-
 use serde_json::{Map, Value, json};
 
 use crate::{
@@ -13,6 +11,7 @@ use crate::{
         IrThinkingRequest, IrToolArguments, IrToolResultContent, RequestOptions, ReturnContext,
         flatten_namespace_tool_name, sanitize_anthropic_tool_id,
         tool_catalog::{LoweredToolKind, ResolvedToolChoice, ToolCatalog, parse_tool_arguments},
+        tool_history::{ToolCalls, ToolHistory},
     },
 };
 /// Anthropic's required `max_tokens` when the source request omits a cap.
@@ -21,6 +20,7 @@ pub(crate) fn encode_request(
     ir: IrRequest,
     options: &RequestOptions,
     return_context: &mut ReturnContext,
+    history: &mut ToolHistory,
 ) -> Result<anthropic::Request> {
     let mut search = ir.encode_search(Dialect::AnthropicMessages)?;
 
@@ -72,7 +72,8 @@ pub(crate) fn encode_request(
         push_system_block(&mut system, block)?;
     }
 
-    let mut messages = encode_items_to_messages(ir.items, &mut system, return_context)?;
+    let mark_unanswered = options.mark_unanswered_calls;
+    let mut messages = encode_items_to_messages(ir.items, &mut system, mark_unanswered, history)?;
 
     for message in &mut messages {
         if let anthropic::Content::Blocks(blocks) = &mut message.content {
@@ -342,7 +343,8 @@ fn append_system_json_block(system: &mut Option<System>, block: Value) {
 fn encode_items_to_messages(
     mut items: Vec<IrInputItem>,
     system: &mut Option<System>,
-    _return_context: &ReturnContext,
+    mark_unanswered: bool,
+    history: &mut ToolHistory,
 ) -> Result<Vec<anthropic::Message>> {
     // Preserve bare-string user turn fast shape (`Content::Text`).
     if items.len() == 1
@@ -370,6 +372,7 @@ fn encode_items_to_messages(
     }
 
     let mut messages: Vec<anthropic::Message> = Vec::new();
+    let mut calls = ToolCalls::new();
     for item in items {
         match item {
             IrInputItem::Message {
@@ -455,8 +458,20 @@ fn encode_items_to_messages(
                         extra,
                     }),
                 );
+                calls.add(call.call_id, messages.len() - 1);
             }
             IrInputItem::ToolResult(result) => {
+                let Some((message, answer)) = calls.answer(&result.call_id) else {
+                    history.unmatched_results += 1;
+                    continue;
+                };
+                if answer.is_some() {
+                    history.repeated_results += 1;
+                    continue;
+                }
+                if !messages[message + 1..].iter().all(is_empty) {
+                    history.moved_results += 1;
+                }
                 let content = match result.content {
                     IrToolResultContent::Text { text, .. } => Value::String(text),
                     IrToolResultContent::Parts { parts, .. } => {
@@ -473,22 +488,25 @@ fn encode_items_to_messages(
                 if let Some(control) = result.cache_control {
                     extra.insert("cache_control".to_owned(), control);
                 }
-                push_block(
-                    &mut messages,
-                    "user".to_owned(),
-                    ContentBlock::Known(KnownBlock::ToolResult {
-                        tool_use_id: sanitize_anthropic_tool_id(&result.call_id),
-                        content: Some(content),
-                        is_error: result.is_error.then_some(true),
-                        extra,
-                    }),
-                );
+                *answer = Some(ContentBlock::Known(KnownBlock::ToolResult {
+                    tool_use_id: sanitize_anthropic_tool_id(&result.call_id),
+                    content: Some(content),
+                    is_error: result.is_error.then_some(true),
+                    extra,
+                }));
+                // What the assistant says after a result is another message.
+                if messages.last().is_some_and(|last| last.role == "assistant") {
+                    messages.push(anthropic::Message {
+                        role: "user".to_owned(),
+                        content: anthropic::Content::Blocks(Vec::new()),
+                    });
+                }
             }
             IrInputItem::NativeHistory { .. } => {}
         }
     }
 
-    let messages = normalize_tool_pairing(messages);
+    let messages = attach_tool_results(messages, calls, mark_unanswered, history);
     Ok(merge_consecutive_messages(messages))
 }
 
@@ -872,91 +890,60 @@ fn is_thinking_block(block: &ContentBlock) -> bool {
     }
 }
 
-fn normalize_tool_pairing(messages: Vec<anthropic::Message>) -> Vec<anthropic::Message> {
-    let mut results: HashMap<String, VecDeque<(usize, ContentBlock)>> = HashMap::new();
-    for (message_index, message) in messages.iter().enumerate() {
-        if message.role != "user" {
-            continue;
-        }
-        if let anthropic::Content::Blocks(blocks) = &message.content {
-            for block in blocks {
-                if let ContentBlock::Known(KnownBlock::ToolResult { tool_use_id, .. }) = block {
-                    results
-                        .entry(tool_use_id.clone())
-                        .or_default()
-                        .push_back((message_index, block.clone()));
-                }
-            }
-        }
-    }
-
+/// Put the results of each message directly after it, as this format requires.
+/// A call without a result is left out, or answered with an error.
+fn attach_tool_results(
+    messages: Vec<anthropic::Message>,
+    mut calls: ToolCalls<ContentBlock>,
+    mark_unanswered: bool,
+    history: &mut ToolHistory,
+) -> Vec<anthropic::Message> {
     let mut out = Vec::with_capacity(messages.len());
-    for (message_index, message) in messages.into_iter().enumerate() {
-        match message.role.as_str() {
-            "assistant" => {
-                let blocks = message.content.into_blocks();
-                let mut assistant_blocks = Vec::new();
-                let mut result_blocks = Vec::new();
-                for block in blocks {
-                    match &block {
-                        ContentBlock::Known(KnownBlock::ToolUse { id, .. }) => {
-                            if let Some(result) =
-                                take_next_result_after(&mut results, id, message_index)
-                            {
-                                assistant_blocks.push(block);
-                                result_blocks.push(result);
-                            }
-                        }
-                        _ => assistant_blocks.push(block),
-                    }
-                }
-                if !assistant_blocks.is_empty() {
-                    out.push(anthropic::Message {
-                        role: "assistant".to_owned(),
-                        content: anthropic::Content::Blocks(assistant_blocks),
-                    });
-                }
-                if !result_blocks.is_empty() {
-                    out.push(anthropic::Message {
-                        role: "user".to_owned(),
-                        content: anthropic::Content::Blocks(result_blocks),
-                    });
-                }
-            }
-            "user" => {
-                let blocks = message.content.into_blocks();
-                let non_results: Vec<_> = blocks
-                    .into_iter()
-                    .filter(|block| {
-                        !matches!(block, ContentBlock::Known(KnownBlock::ToolResult { .. }))
-                    })
-                    .collect();
-                if !non_results.is_empty() {
-                    out.push(anthropic::Message {
-                        role: "user".to_owned(),
-                        content: anthropic::Content::Blocks(non_results),
-                    });
-                }
-            }
-            _ => out.push(message),
+    let mut push = |role: String, blocks: Vec<ContentBlock>| {
+        if !blocks.is_empty() {
+            let content = anthropic::Content::Blocks(blocks);
+            out.push(anthropic::Message { role, content });
         }
+    };
+    for (index, message) in messages.into_iter().enumerate() {
+        let mut blocks = message.content.into_blocks();
+        let mut found = calls.take(index).into_iter();
+        let mut results = Vec::with_capacity(found.len());
+        blocks.retain(|block| {
+            let ContentBlock::Known(KnownBlock::ToolUse { id, .. }) = block else {
+                return true;
+            };
+            if let Some(result) = found.next().flatten() {
+                results.push(result);
+            } else if mark_unanswered {
+                history.marked_calls += 1;
+                results.push(missing_result(id.clone()));
+            } else {
+                history.unanswered_calls += 1;
+                return false;
+            }
+            true
+        });
+        push(message.role, blocks);
+        push("user".to_owned(), results);
     }
     out
 }
 
-fn take_next_result_after(
-    results: &mut HashMap<String, VecDeque<(usize, ContentBlock)>>,
-    tool_use_id: &str,
-    message_index: usize,
-) -> Option<ContentBlock> {
-    let matches = results.get_mut(tool_use_id)?;
-    while let Some((result_index, _)) = matches.front() {
-        if *result_index > message_index {
-            break;
-        }
-        matches.pop_front();
-    }
-    matches.pop_front().map(|(_, block)| block)
+/// Say what is known about the call and nothing else.
+fn missing_result(tool_use_id: String) -> ContentBlock {
+    let text =
+        "The conversation has no result for this call. It is not known whether the tool ran.";
+    ContentBlock::Known(KnownBlock::ToolResult {
+        tool_use_id,
+        content: Some(text.into()),
+        is_error: Some(true),
+        extra: Map::new(),
+    })
+}
+
+fn is_empty(message: &anthropic::Message) -> bool {
+    matches!(&message.content, anthropic::Content::Blocks(blocks) if blocks.is_empty())
 }
 
 impl crate::ir::controls::CarriesControl for anthropic::Request {

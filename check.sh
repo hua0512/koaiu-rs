@@ -36,7 +36,7 @@ check_examples() {
     for example in lookup conflict unknown; do
         cargo run --frozen --quiet -p koaiu-models --example "$example"
     done
-    for example in round_trip host bridge attempts usage history; do
+    for example in round_trip host bridge attempts interrupted usage history; do
         cargo run --frozen --quiet -p koaiu-dialect --example "$example"
     done
     for example in stream usage; do

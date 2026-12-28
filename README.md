@@ -129,6 +129,7 @@ Each answer names its source: the vendor's documentation, or an entry of models.
 | Forward a stream and handle each way it can end | [host.rs](crates/koaiu-dialect/examples/host.rs) |
 | Answer with JSON when the upstream streams, or the other way round | [bridge.rs](crates/koaiu-dialect/examples/bridge.rs) |
 | Check signatures in the history before you try another account | [attempts.rs](crates/koaiu-dialect/examples/attempts.rs) |
+| Go on with a conversation that broke off while tools were running | [interrupted.rs](crates/koaiu-dialect/examples/interrupted.rs) |
 | Count the tokens of a reply without converting it | [usage.rs](crates/koaiu-dialect/examples/usage.rs) |
 | Continue Responses conversations that the upstream does not store | [history.rs](crates/koaiu-dialect/examples/history.rs) |
 | Use asynchronous streams | [stream.rs](crates/koaiu-dialect/examples/stream.rs) |
@@ -138,7 +139,7 @@ To run the gateway, clone the repository and use `cargo run` in the `standalone`
 
 ## Limits to know
 
-- The formats differ, so a conversion can lose something. `omissions()` lists request controls that the upstream did not take. Tool schemas, encrypted history and hosted tools that have no equivalent are refused by default. [Fidelity and limits](crates/koaiu-dialect/README.md#fidelity-and-limits) has the details.
+- The formats differ, so a conversion can lose something. `omissions()` lists request controls that the upstream did not take, and counts tool calls and results that it could not get. Tool schemas, encrypted history and hosted tools that have no equivalent are refused by default. [Fidelity and limits](crates/koaiu-dialect/README.md#fidelity-and-limits) has the details.
 - If both sides use the same format, the body passes through and is not checked.
 - One SSE event can have up to 8 MiB. The length, duration and total memory of a stream are not limited. Set those limits where you read the source.
 - Signatures and encrypted reasoning from a client are untrusted. Your application decides which ones it issued.

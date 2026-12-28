@@ -1,6 +1,6 @@
 //! Neutral IR → Google Gemini `generateContent` request encoder.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde_json::{Map, Value, json};
 
@@ -18,6 +18,7 @@ use crate::{
         IrToolArguments, IrToolChoice, IrToolKind, IrToolResultContent, RequestOptions,
         ReturnContext, TOOL_ERROR_PREFIX, flatten_namespace_tool_name,
         tool_catalog::{LoweredToolKind, ResolvedToolChoice, ToolCatalog, parse_tool_arguments},
+        tool_history::ToolHistory,
     },
 };
 
@@ -26,6 +27,7 @@ pub(crate) fn encode_request(
     ir: IrRequest,
     options: &RequestOptions,
     return_context: &mut ReturnContext,
+    history: &mut ToolHistory,
 ) -> Result<gemini::Request> {
     let has_web_search = ir
         .tools
@@ -100,6 +102,7 @@ pub(crate) fn encode_request(
         structured_error_key,
         ir.source,
         options,
+        history,
     )?;
     if contents.is_empty() {
         return Err(DialectError::UnexpectedShape(
@@ -202,6 +205,7 @@ fn encode_items_to_contents(
     structured_error_key: bool,
     source: Dialect,
     options: &crate::ir::RequestOptions,
+    history: &mut ToolHistory,
 ) -> Result<Vec<Content>> {
     // Preserve bare-string single-turn text verbatim (even if empty).
     if items.len() == 1
@@ -217,7 +221,7 @@ fn encode_items_to_contents(
         return Ok(vec![content("user", vec![text_part(text.clone())])]);
     }
 
-    let items = normalize_gemini_tool_pairing(items);
+    let items = normalize_gemini_tool_pairing(items, history);
 
     let mut output_positions: HashMap<String, Vec<usize>> = HashMap::new();
     for (idx, item) in items.iter().enumerate() {
@@ -290,6 +294,7 @@ fn encode_items_to_contents(
                     IrToolArguments::RawText(text) => json!({ "input": text }),
                 };
                 if !has_matching_output {
+                    history.unanswered_calls += 1;
                     continue;
                 }
                 if !call.call_id.is_empty() && !flat_name.is_empty() {
@@ -418,7 +423,10 @@ fn is_gemini_function_response_inline_media(part: &Part) -> bool {
     ) || media_type.starts_with("audio/")
 }
 
-fn normalize_gemini_tool_pairing(items: Vec<IrInputItem>) -> Vec<IrInputItem> {
+fn normalize_gemini_tool_pairing(
+    items: Vec<IrInputItem>,
+    history: &mut ToolHistory,
+) -> Vec<IrInputItem> {
     let mut output_queues: HashMap<String, VecDeque<usize>> = HashMap::new();
     for (idx, item) in items.iter().enumerate() {
         if let IrInputItem::ToolResult(result) = item
@@ -437,10 +445,14 @@ fn normalize_gemini_tool_pairing(items: Vec<IrInputItem>) -> Vec<IrInputItem> {
     let mut slots: Vec<Option<IrInputItem>> = items.into_iter().map(Some).collect();
     let mut out = Vec::with_capacity(slots.len());
     let mut pending_outputs: Vec<usize> = Vec::new();
+    // Results that were placed before the loop got to where they were. Each
+    // message or call that it finds on the way there is one they moved over.
+    let mut ahead: HashSet<usize> = HashSet::new();
 
     for idx in 0..slots.len() {
         if matches!(slots[idx], Some(IrInputItem::ToolCall(_))) {
             let item = slots[idx].take().expect("checked above");
+            history.moved_results += ahead.drain().count();
             if let IrInputItem::ToolCall(call) = &item
                 && !call.call_id.is_empty()
                 && let Some(queue) = output_queues.get_mut(&call.call_id)
@@ -459,14 +471,21 @@ fn normalize_gemini_tool_pairing(items: Vec<IrInputItem>) -> Vec<IrInputItem> {
             continue;
         }
         if slots[idx].is_none() {
+            ahead.remove(&idx);
             continue;
         }
         for pos in pending_outputs.drain(..) {
             if let Some(output_item) = slots[pos].take() {
+                if pos != idx {
+                    ahead.insert(pos);
+                }
                 out.push(output_item);
             }
         }
         if let Some(item) = slots[idx].take() {
+            if matches!(item, IrInputItem::Message { .. }) {
+                history.moved_results += ahead.drain().count();
+            }
             out.push(item);
         }
     }

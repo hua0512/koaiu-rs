@@ -17,7 +17,7 @@ use crate::{
         IrReasoningItem, IrReasoningReplay, IrRequest, IrRole, IrSampling, IrSystemBlock,
         IrThinkingMode, IrThinkingRequest, IrTool, IrToolArguments, IrToolCall, IrToolCallKind,
         IrToolChoice, IrToolKind, IrToolResult, IrToolResultContent, IrToolSelector, IrWebSearch,
-        TOOL_ERROR_PREFIX,
+        TOOL_ERROR_PREFIX, tool_history::ToolHistory,
     },
 };
 
@@ -368,6 +368,7 @@ pub(crate) fn decode_request(body: crate::translate::RequestInput<'_>) -> Result
         },
         web_search,
         requested,
+        tool_history: ToolHistory::default(),
     })
 }
 
