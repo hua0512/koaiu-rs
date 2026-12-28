@@ -5,7 +5,8 @@
 //!
 //! - [`Usage::count`] is the evidence. A counter can be missing, reported,
 //!   also as zero, or invalid.
-//! - [`Usage::is_final`] says whether the counts describe the whole reply.
+//! - [`Usage::is_final`] says whether they were reported at the end of the
+//!   reply. It says nothing about whether they are complete or right.
 //! - [`Usage::tokens`] adds the counts up, or names the one that prevents it.
 //!
 //! Whether to trust or charge any of it is up to you.
@@ -387,6 +388,10 @@ impl Usage {
     /// stay partial if the connection breaks or if the end of the reply has
     /// no counts. A reply that failed can still have final counts. How it
     /// ended is a separate question, which [`Terminal`] answers.
+    ///
+    /// This is only about the time of the report. Final counts can still be
+    /// missing, invalid or wrong. [`Self::count`] shows the evidence, and
+    /// [`Self::tokens`] fails if the counts do not add up.
     #[must_use]
     pub const fn is_final(&self) -> bool {
         self.is_final

@@ -12,9 +12,7 @@ use crate::{
     dialects::responses::{
         is_server_side_custom_tool_call,
         normalizer::json_timestamp_u64,
-        terminal::{
-            ResponsesTerminalKind, classify_responses_terminal, is_statusless_request_error,
-        },
+        terminal::{ResponsesTerminalKind, is_statusless_request_error, responses_failure},
     },
     ir::{
         IrReasoningReplay, IrUsage, TOOL_SEARCH_PROXY_NAME, joined_text::JoinedText,
@@ -101,9 +99,7 @@ impl ResponsesStreamIn {
             return Ok(Vec::new());
         }
         let data = &event.data;
-        if let Some(terminal) = classify_responses_terminal(data)
-            && terminal.kind != ResponsesTerminalKind::Incomplete
-        {
+        if let Some(terminal) = responses_failure(event.event.as_deref(), data) {
             self.terminal_emitted = true;
             let statusless_request_error = is_statusless_request_error(data);
             let error_type =
@@ -170,7 +166,11 @@ impl ResponsesStreamIn {
             "response.custom_tool_call_input.done" => self.on_custom_input_done(data),
             "response.output_item.done" => self.on_item_done(data),
             "response.completed" | "response.done" | "response.incomplete" => {
-                self.on_terminal(kind, data)
+                match ResponsesTerminalKind::read(event.event.as_deref(), data) {
+                    Some(end) => self.on_terminal(end, data),
+                    // The status says that the reply is still running.
+                    None => Vec::new(),
+                }
             }
             _ => Vec::new(),
         };

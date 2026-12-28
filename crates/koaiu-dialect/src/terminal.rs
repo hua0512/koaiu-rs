@@ -29,8 +29,8 @@ use crate::{
             self, codec::gemini_failed_finish_message, codec::gemini_finish_reason_to_status,
         },
         responses::terminal::{
-            ResponsesTerminalKind, classify_openai_transient_capacity, classify_responses_terminal,
-            is_cut_short, is_openai_deterministic_client_code, is_openai_request_rejection_code,
+            ResponsesTerminalKind, classify_openai_transient_capacity,
+            is_openai_deterministic_client_code, is_openai_request_rejection_code,
             is_openai_spend_limit_code, is_openai_tool_rate_limit_code, is_safety_trigger_code,
             is_statusless_request_error, responses_error_message, responses_error_object,
         },
@@ -386,7 +386,7 @@ impl Failure {
     }
 
     /// Read a native event or whole reply that [`reports_failure`].
-    pub(crate) fn reported(upstream: Dialect, value: &Value) -> Self {
+    pub(crate) fn reported(upstream: Dialect, name: Option<&str>, value: &Value) -> Self {
         let value = match upstream {
             Dialect::GeminiGenerateContent => value.get("response").unwrap_or(value),
             _ => value,
@@ -414,8 +414,7 @@ impl Failure {
             }
         }
         let is_cancelled = upstream == Dialect::OpenAiResponses
-            && classify_responses_terminal(value)
-                .is_some_and(|end| end.kind == ResponsesTerminalKind::Cancelled);
+            && ResponsesTerminalKind::read(name, value) == Some(ResponsesTerminalKind::Cancelled);
         let mut failure = Self::read(upstream, None, value);
         if is_cancelled {
             failure.kind = FailureKind::Cancelled;
@@ -625,6 +624,11 @@ impl Terminal {
     /// several candidates, use
     /// [`ResponseCompletion`](crate::dialects::gemini::ResponseCompletion).
     ///
+    /// A Responses event and the response in it can contradict each other. A
+    /// failure or cancellation in either one wins. Apart from that, a status
+    /// that is still running or unknown means that the reply has not ended,
+    /// whatever the event says. A missing status leaves it to the event.
+    ///
     /// ```
     /// use koaiu_dialect::{Dialect, terminal::Terminal};
     /// use serde_json::json;
@@ -639,7 +643,7 @@ impl Terminal {
     #[must_use]
     pub fn read(upstream: Dialect, value: &Value) -> Option<Self> {
         if reports_failure(upstream, None, value) {
-            return Some(Self::Failed(Failure::reported(upstream, value)));
+            return Some(Self::Failed(Failure::reported(upstream, None, value)));
         }
         let text = |value: &Value| value.as_str().map(str::to_owned);
         match upstream {
@@ -659,25 +663,18 @@ impl Terminal {
                 Some(Self::stopped(stop, &reason))
             }
             Dialect::OpenAiResponses => {
+                if ResponsesTerminalKind::read(None, value)? == ResponsesTerminalKind::Completed {
+                    return Some(Self::Completed);
+                }
                 let response = value.get("response").unwrap_or(value);
-                let status = response.get("status").and_then(Value::as_str);
-                let kind = value.get("type").and_then(Value::as_str);
-                if is_cut_short(value) {
-                    let reason = response.pointer("/incomplete_details/reason");
-                    let reason = reason.and_then(Value::as_str).unwrap_or("unknown");
-                    let stop = if reason == "content_filter" {
-                        IrStopReason::ContentFilter
-                    } else {
-                        IrStopReason::MaxTokens
-                    };
-                    return Some(Self::stopped(stop, reason));
-                }
-                match (kind, status) {
-                    (Some("response.completed" | "response.done"), _) => Some(Self::Completed),
-                    // An output item has a status of its own.
-                    (None, Some("completed")) => Some(Self::Completed),
-                    _ => None,
-                }
+                let reason = response.pointer("/incomplete_details/reason");
+                let reason = reason.and_then(Value::as_str).unwrap_or("unknown");
+                let stop = if reason == "content_filter" {
+                    IrStopReason::ContentFilter
+                } else {
+                    IrStopReason::MaxTokens
+                };
+                Some(Self::stopped(stop, reason))
             }
             Dialect::OpenAiChatCompletions => {
                 Self::worst(value.get("choices"), "finish_reason", |reason| {
@@ -736,8 +733,9 @@ impl Terminal {
 pub(crate) fn reports_failure(upstream: Dialect, name: Option<&str>, data: &Value) -> bool {
     match upstream {
         Dialect::AnthropicMessages => name == Some("error") || data["type"] == "error",
-        Dialect::OpenAiResponses => classify_responses_terminal(data)
-            .is_some_and(|end| end.kind != ResponsesTerminalKind::Incomplete),
+        Dialect::OpenAiResponses => {
+            ResponsesTerminalKind::read(name, data).is_some_and(ResponsesTerminalKind::is_failure)
+        }
         Dialect::OpenAiChatCompletions => chat::reports_failure(data),
         Dialect::GeminiGenerateContent => gemini::reports_failure(data),
         _ => false,

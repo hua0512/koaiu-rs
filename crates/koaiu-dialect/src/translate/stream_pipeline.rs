@@ -14,6 +14,7 @@ use crate::{
                 normalize_responses_done_terminal,
             },
             stream::{ResponsesStreamIn, ResponsesStreamOut},
+            terminal::ResponsesTerminalKind,
         },
     },
     error::{DialectError, Result},
@@ -737,7 +738,8 @@ impl SseChunkTranslator {
         for event in &events {
             self.source_facts.observe(self.from, event);
             if self.source_facts.failed && self.failure.is_none() {
-                let failure = Failure::reported(self.from, &event.data);
+                let name = event.event.as_deref();
+                let failure = Failure::reported(self.from, name, &event.data);
                 self.failure = Some(Box::new(failure));
             }
         }
@@ -1162,13 +1164,13 @@ fn classify_responses_raw_frame(
             || suffix.starts_with(b"failed")
             || suffix.starts_with(b"incomplete")
             || suffix.starts_with(b"done")
+            || suffix.starts_with(b"cancelled")
+            || suffix.starts_with(b"canceled")
         {
             return ResponsesPrefilterAction::FullParse;
         }
         if terminal_output.is_some() && quoted {
-            if suffix.starts_with(b"cancelled\"")
-                || suffix.starts_with(b"canceled\"")
-                || suffix.starts_with(b"output_item.added\"")
+            if suffix.starts_with(b"output_item.added\"")
                 || suffix.starts_with(b"output_item.done\"")
                 || suffix.starts_with(b"function_call_arguments.done\"")
                 || suffix.starts_with(b"custom_tool_call_input.done\"")
@@ -1544,15 +1546,16 @@ impl SourceCompletionFacts {
                 self.terminal |= kind == Some("message_stop") && self.anthropic_stop_reason;
             }
             Dialect::OpenAiResponses => {
-                let terminal = matches!(
-                    kind,
-                    Some(
-                        "response.completed"
-                            | "response.failed"
-                            | "response.incomplete"
-                            | "response.done"
-                    )
-                );
+                let terminal =
+                    matches!(
+                        kind,
+                        Some(
+                            "response.completed"
+                                | "response.failed"
+                                | "response.incomplete"
+                                | "response.done"
+                        )
+                    ) && ResponsesTerminalKind::read(event.event.as_deref(), &event.data).is_some();
                 self.terminal |= terminal;
                 self.usage |= terminal
                     && event

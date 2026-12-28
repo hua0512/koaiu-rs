@@ -3,8 +3,10 @@ use bytes::Bytes;
 use koaiu_dialect::{
     Dialect, DialectError, DialectPair, RequestOptions, ResponseOptions,
     diagnostics::{ConversionCode, Omission},
+    terminal::FailureKind,
     translate::{
-        ChunkOutput, ConversionOutcome, RequestInput, SourceOutcome, SseChunkTranslator,
+        ChunkOutput, CollectLimits, ConversionOutcome, ReplyCollector, ReplyError, RequestInput,
+        ResponsesTerminalOutputNormalizer, SourceOutcome, SseChunkTranslator,
         TranslatedRequestBody,
     },
 };
@@ -358,6 +360,17 @@ fn frames(parts: &[Vec<Value>]) -> Vec<u8> {
         wire.push_str(&format!("data: {data}\n\n"));
     }
     wire.into_bytes()
+}
+
+fn collector(client: Dialect) -> ReplyCollector {
+    let body = Bytes::from(request(client).to_string());
+    let sent = pair(client, RESPONSES).request_with_options(&body, &named());
+    let options = ResponseOptions::default().with_created_at(1);
+    let reply = sent.unwrap().into_parts().1.with_options(options);
+    reply.collect(CollectLimits {
+        wire_bytes: 1 << 16,
+        reply_bytes: 1 << 16,
+    })
 }
 
 fn chunks(pair: DialectPair) -> SseChunkTranslator {
@@ -717,6 +730,238 @@ fn a_legacy_last_event_can_say_that_the_reply_was_cut_short() {
         for status in [Some("incomplete"), None] {
             assert_eq!(convert("response.done", status), expected, "{client:?}");
         }
+    }
+}
+
+/// A last event that is not one, with a whole answer and counts in it.
+fn contradictory(kind: &str, status: &str, is_typed: bool) -> Vec<Value> {
+    let mut last = completion(RESPONSES).remove(0);
+    last["type"] = json!(kind);
+    last["response"]["status"] = json!(status);
+    if !is_typed {
+        last["type"] = json!(null);
+    }
+    vec![last]
+}
+
+/// Frames whose type can be in the event name alone.
+fn named_frames(events: &[(&str, Value)]) -> Vec<u8> {
+    let frames = events
+        .iter()
+        .map(|(kind, data)| format!("event: {kind}\ndata: {data}\n\n"));
+    frames.collect::<String>().into_bytes()
+}
+
+const STILL_RUNNING: [(&str, &str); 5] = [
+    ("response.done", "queued"),
+    ("response.completed", "in_progress"),
+    ("response.completed", "paused"),
+    ("response.incomplete", "queued"),
+    ("response.done", "in_progress"),
+];
+const NOT_SUCCESSFUL: [(&str, &str); 6] = [
+    ("response.failed", "incomplete"),
+    ("response.failed", "completed"),
+    ("response.cancelled", "completed"),
+    ("response.canceled", "completed"),
+    ("response.done", "canceled"),
+    ("response.completed", "failed"),
+];
+
+/// The wire up to and with a contradictory last event.
+fn contradictory_wire(kind: &str, status: &str, is_typed: bool) -> Vec<u8> {
+    let last = contradictory(kind, status, is_typed).remove(0);
+    [frames(&[opening(RESPONSES)]), named_frames(&[(kind, last)])].concat()
+}
+
+#[test]
+fn a_contradictory_last_event_is_never_a_success() {
+    let cases = STILL_RUNNING.map(|case| (case, SourceOutcome::Truncated));
+    let failed = NOT_SUCCESSFUL.map(|case| (case, SourceOutcome::Failed));
+    for ((kind, status), expected) in cases.into_iter().chain(failed) {
+        for (client, is_typed) in TEXT.iter().flat_map(|c| [(*c, true), (*c, false)]) {
+            let context = format!("{client:?} {kind} {status} typed: {is_typed}");
+            let wire = contradictory_wire(kind, status, is_typed);
+            let (_, end) = run(pair(client, RESPONSES), &wire, usize::MAX);
+            assert_eq!(end.outcome.source, expected, "{context}");
+            assert!(!end.outcome.succeeded(), "{context}");
+
+            let mut whole = collector(client);
+            let _ = whole.push(wire.into());
+            let error = whole.finish().unwrap_err();
+            let is_expected = match expected {
+                SourceOutcome::Failed => matches!(error, ReplyError::Failed { .. }),
+                _ => matches!(error, ReplyError::Truncated),
+            };
+            assert!(is_expected, "{context}: {error:?}");
+        }
+    }
+}
+
+/// A cancellation needs no response object, whichever way it is spelled.
+#[test]
+fn a_bare_cancellation_is_a_failure() {
+    for (client, kind) in TEXT
+        .iter()
+        .flat_map(|c| ["response.cancelled", "response.canceled"].map(|kind| (*c, kind)))
+    {
+        for data in [json!({"type":kind}), json!({})] {
+            let begun = frames(&[opening(RESPONSES)]);
+            let wire = [begun, named_frames(&[(kind, data)])].concat();
+            let (_, end) = run(pair(client, RESPONSES), &wire, usize::MAX);
+            assert_eq!(end.outcome.source, SourceOutcome::Failed, "{client:?}");
+            let mut whole = collector(client);
+            let _ = whole.push(wire.into());
+            let error = whole.finish().unwrap_err();
+            let ReplyError::Failed { failure, .. } = error else {
+                panic!("{client:?} {kind}: {error:?}");
+            };
+            assert_eq!(failure.kind, FailureKind::Cancelled, "{client:?} {kind}");
+        }
+    }
+}
+
+/// A name alone cannot turn data that is no event into the end of a reply.
+#[test]
+fn an_event_name_without_an_object_ends_nothing() {
+    for client in TEXT {
+        for kind in ["response.done", "response.completed"] {
+            for data in [json!([]), json!("x"), json!(7)] {
+                let last = named_frames(&[(kind, data.clone())]);
+                let wire = [frames(&[opening(RESPONSES)]), last].concat();
+                let (_, end) = run(pair(client, RESPONSES), &wire, usize::MAX);
+                assert!(!end.outcome.succeeded(), "{client:?} {kind} {data}");
+                let mut whole = collector(client);
+                let _ = whole.push(wire.into());
+                assert!(whole.finish().is_err(), "{client:?} {kind} {data}");
+            }
+        }
+    }
+}
+
+/// Only the last event gets the output that the stream delivered before.
+#[test]
+fn a_reply_that_is_still_running_gets_no_restored_output() {
+    let call = json!({"type":"function_call","id":"f","call_id":"c","name":"weather",
+        "arguments":"{}","status":"completed"});
+    for (kind, status) in STILL_RUNNING {
+        let mut normalizer = ResponsesTerminalOutputNormalizer::default();
+        normalizer.observe(&mut item("done", 0, call.clone()));
+        let mut early = json!({"type":kind,"response":{"id":"a","status":status,"output":[]}});
+        let sent = early.clone();
+        assert!(!normalizer.observe(&mut early), "{kind} {status}");
+        assert_eq!(early, sent);
+        let mut last = json!({"type":"response.completed",
+            "response":{"id":"a","status":"completed","output":[]}});
+        assert!(normalizer.observe(&mut last));
+        assert_eq!(last["response"]["output"], json!([call]));
+    }
+}
+
+/// The real end can still follow, and nothing is lost or sent twice.
+#[test]
+fn a_reply_that_is_still_running_can_end_later() {
+    for (client, (kind, status)) in TEXT.iter().flat_map(|c| STILL_RUNNING.map(|s| (*c, s))) {
+        let early = contradictory(kind, status, true);
+        let mut end = completion(RESPONSES);
+        // The collected output comes from the items that were streamed.
+        end[0]["response"]["output"] = json!([]);
+        let done = item(
+            "done",
+            0,
+            json!({"type":"message","id":"i","role":"assistant",
+            "status":"completed","content":[{"type":"output_text","text":"sun"}]}),
+        );
+        let begun = [opening(RESPONSES), vec![done]].concat();
+        let plain = frames(&[begun.clone(), end.clone()]);
+        let wire = frames(&[begun, early, end]);
+
+        let collect = |wire: &[u8]| {
+            let mut whole = collector(client);
+            let _ = whole.push(Bytes::copy_from_slice(wire));
+            whole.finish().unwrap()
+        };
+        assert_eq!(
+            collect(&wire),
+            collect(&plain),
+            "{client:?} {kind} {status}"
+        );
+        let (out, end) = run(pair(client, RESPONSES), &wire, usize::MAX);
+        assert!(end.outcome.succeeded(), "{client:?} {kind} {status}");
+        if client != RESPONSES {
+            assert_eq!(out, run(pair(client, RESPONSES), &plain, usize::MAX).0);
+        }
+    }
+}
+
+/// A collected native reply says how it ended, as its last event did.
+#[test]
+fn a_collected_reply_keeps_the_end_of_its_last_event() {
+    let limit = json!({"reason":"max_output_tokens"});
+    for (kind, status, details, expected) in [
+        ("response.done", None, json!(null), "completed"),
+        ("response.done", None, limit.clone(), "incomplete"),
+        ("response.incomplete", None, limit.clone(), "incomplete"),
+        (
+            "response.incomplete",
+            Some("completed"),
+            limit,
+            "incomplete",
+        ),
+        (
+            "response.completed",
+            Some("completed"),
+            json!(null),
+            "completed",
+        ),
+    ] {
+        for is_typed in [true, false] {
+            let mut last = contradictory(kind, "", is_typed).remove(0);
+            last["response"]["status"] = json!(status);
+            last["response"]["incomplete_details"] = details.clone();
+            let mut whole = collector(RESPONSES);
+            let _ = whole.push(named_frames(&[(kind, last)]).into());
+            let body: Value = serde_json::from_slice(&whole.finish().unwrap()).unwrap();
+            assert_eq!(body["status"], expected, "{kind} {status:?}");
+            assert_eq!(body["output"][0]["content"][0]["text"], "sun");
+        }
+    }
+}
+
+#[cfg(feature = "async-stream")]
+#[test]
+fn an_async_stream_reads_a_contradictory_last_event_like_a_synchronous_one() {
+    use futures::{StreamExt, stream};
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let cases = STILL_RUNNING.iter().chain(&NOT_SUCCESSFUL);
+    for (client, (kind, status)) in TEXT.iter().flat_map(|c| cases.clone().map(|s| (*c, s))) {
+        let wire = contradictory_wire(kind, status, true);
+        let (expected, end) = run(pair(client, RESPONSES), &wire, 11);
+        let body = Bytes::from(request(client).to_string());
+        let sent = pair(client, RESPONSES).request_with_options(&body, &named());
+        let options = ResponseOptions::default().with_created_at(1);
+        let reply = sent.unwrap().into_parts().1.with_options(options);
+        let pieces: Vec<_> = wire.chunks(11).map(Bytes::copy_from_slice).collect();
+        runtime.block_on(async {
+            let source = stream::iter(pieces.into_iter().map(Ok::<_, ()>));
+            let mut converted = std::pin::pin!(reply.stream(source));
+            let (mut out, mut has_error) = (Vec::new(), false);
+            while let Some(part) = converted.next().await {
+                match part {
+                    Ok(bytes) => out.extend(bytes),
+                    Err(_) => has_error = true,
+                }
+            }
+            let context = format!("{client:?} {kind} {status}");
+            assert_eq!(out, expected, "{context}");
+            assert_eq!(has_error, end.error.is_some(), "{context}");
+            assert_eq!(converted.outcome(), end.outcome, "{context}");
+            assert!(!converted.outcome().succeeded(), "{context}");
+        });
     }
 }
 

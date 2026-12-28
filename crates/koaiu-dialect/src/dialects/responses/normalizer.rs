@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
+use super::terminal::ResponsesTerminalKind;
 use crate::sse::SseEvent;
 
 /// Restores caller-supplied `instructions` when an upstream echoes a provider override.
@@ -114,13 +115,16 @@ impl ResponsesMetadataNormalizer {
 /// `response.completed` or `response.incomplete` shape before a
 /// Responses-aware machine consumes it.
 pub(crate) fn normalize_responses_done_terminal(event: &mut SseEvent) {
-    if event.data.get("type").and_then(Value::as_str) != Some("response.done") {
+    let name = event.event.as_deref();
+    let kind = event.data.get("type").and_then(Value::as_str).or(name);
+    if kind != Some("response.done") {
         return;
     }
-    let kind = if super::terminal::is_cut_short(&event.data) {
-        "response.incomplete"
-    } else {
-        "response.completed"
+    let kind = match ResponsesTerminalKind::read(name, &event.data) {
+        Some(ResponsesTerminalKind::Completed) => "response.completed",
+        Some(ResponsesTerminalKind::Incomplete) => "response.incomplete",
+        // It failed, or it is not the end.
+        _ => return,
     };
     event.data["type"] = kind.into();
     event.event = Some(kind.to_owned());
@@ -286,7 +290,7 @@ impl ResponsesTerminalOutputNormalizer {
                 | "response.cancelled"
                 | "response.canceled"
                 | "response.failed",
-            ) => {
+            ) if ResponsesTerminalKind::read(None, event).is_some() => {
                 let repaired = self.repair_terminal(event);
                 super::terminal::normalize_responses_completion(event, self.emitted_output)
                     || repaired
@@ -380,10 +384,8 @@ impl ResponsesTerminalOutputNormalizer {
     }
 
     fn repair_terminal(&self, event: &mut serde_json::Value) -> bool {
-        let nominal_completion = matches!(
-            event.get("type").and_then(Value::as_str),
-            Some("response.completed" | "response.done")
-        ) && !super::terminal::is_cut_short(event);
+        let nominal_completion =
+            ResponsesTerminalKind::read(None, event) == Some(ResponsesTerminalKind::Completed);
         let Some(response) = event
             .get_mut("response")
             .and_then(serde_json::Value::as_object_mut)
@@ -412,13 +414,7 @@ impl ResponsesTerminalOutputNormalizer {
                     break;
                 }
             }
-            if incomplete
-                && nominal_completion
-                && response
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .is_none_or(|status| status == "completed")
-            {
+            if incomplete && nominal_completion {
                 response.insert("output".to_owned(), output.into());
                 response.insert("status".to_owned(), "incomplete".into());
                 response.insert(

@@ -824,9 +824,9 @@ impl ResponseTranslator {
 
     /// The error for a native event or reply that [`terminal::reports_failure`].
     /// A same-format value that already is an error body stays unchanged.
-    fn reported(&self, value: &Value) -> ReplyError {
+    fn reported(&self, name: Option<&str>, value: &Value) -> ReplyError {
         let DialectPair { client, upstream } = self.pair;
-        let failure = Failure::reported(upstream, value);
+        let failure = Failure::reported(upstream, name, value);
         let value = match upstream {
             Dialect::GeminiGenerateContent => value.get("response").unwrap_or(value),
             _ => value,
@@ -846,7 +846,7 @@ impl ResponseTranslator {
     fn check_complete(&self, value: &Value) -> std::result::Result<(), ReplyError> {
         let from = self.pair.upstream;
         if terminal::reports_failure(from, None, value) {
-            return Err(self.reported(value));
+            return Err(self.reported(None, value));
         }
         let is_named = |value: &Value, key: &str| {
             let name = value.get(key).and_then(Value::as_str);

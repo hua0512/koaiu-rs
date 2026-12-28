@@ -12,7 +12,9 @@ use crate::{
     Dialect, DialectError, Result,
     dialects::{
         gemini::{self, PartialFunctionCall, incomplete_partial_call_error},
-        responses::normalizer::normalize_responses_done_terminal,
+        responses::{
+            normalizer::normalize_responses_done_terminal, terminal::ResponsesTerminalKind,
+        },
     },
     ir::{reply::Budget, value_nonempty},
     json_serialized_len,
@@ -471,6 +473,12 @@ struct ResponsesItem {
 impl ResponsesMerge {
     fn push(&mut self, mut event: SseEvent, budget: &mut Budget) -> Result<()> {
         normalize_responses_done_terminal(&mut event);
+        let is_partial = match ResponsesTerminalKind::read(event.event.as_deref(), &event.data) {
+            Some(ResponsesTerminalKind::Completed) => Some(false),
+            Some(ResponsesTerminalKind::Incomplete) => Some(true),
+            // A failure is reported elsewhere.
+            _ => None,
+        };
         let Value::Object(mut data) = event.data else {
             return Err(DialectError::UnexpectedShape("responses stream event"));
         };
@@ -485,10 +493,13 @@ impl ResponsesMerge {
         let kind = kind.or(event.event.as_deref()).unwrap_or_default();
         let (list, at, part_kind, field) = match kind {
             "response.completed" | "response.incomplete" => {
+                let Some(is_partial) = is_partial else {
+                    return Ok(());
+                };
                 let Some(Value::Object(response)) = data.remove("response") else {
                     return Err(DialectError::UnexpectedShape("responses terminal"));
                 };
-                return self.end(response, budget);
+                return self.end(response, is_partial, budget);
             }
             "response.output_item.added" | "response.output_item.done" => {
                 let (Some(index), Some(Value::Object(fields))) = (index, data.remove("item"))
@@ -538,9 +549,15 @@ impl ResponsesMerge {
         }
     }
 
-    fn end(&mut self, mut response: Fields, budget: &mut Budget) -> Result<()> {
+    fn end(&mut self, mut response: Fields, is_partial: bool, budget: &mut Budget) -> Result<()> {
+        // Without the event around it, only the status says how it ended.
+        let status = if is_partial {
+            "incomplete"
+        } else {
+            "completed"
+        };
+        response.insert("status".to_owned(), status.into());
         if response.get("output").is_none_or(|v| !value_nonempty(v)) {
-            let is_partial = response.get("status").and_then(Value::as_str) == Some("incomplete");
             let mut output = Vec::with_capacity(self.items.len());
             for mut item in std::mem::take(&mut self.items).into_values() {
                 if !item.is_done {

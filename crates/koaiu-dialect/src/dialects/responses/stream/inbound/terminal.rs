@@ -6,7 +6,10 @@ use std::borrow::Cow;
 use serde_json::{Value, json};
 
 use crate::{
-    dialects::responses::codec::{custom_arguments, reasoning_text},
+    dialects::responses::{
+        codec::{custom_arguments, reasoning_text},
+        terminal::ResponsesTerminalKind,
+    },
     ir::{IrReasoningReplay, IrStopReason, TOOL_SEARCH_PROXY_NAME, stream::IrStreamEvent},
     tools::arguments::{INCOMPLETE, is_unfinished},
     translate::MAX_SSE_EVENT_BYTES,
@@ -305,7 +308,13 @@ impl ResponsesStreamIn {
         Ok(Some(candidate))
     }
 
-    pub(super) fn on_terminal(&mut self, event_kind: &str, data: &Value) -> Vec<IrStreamEvent> {
+    /// The reply was completed or cut short. A failure never gets here.
+    pub(super) fn on_terminal(
+        &mut self,
+        end: ResponsesTerminalKind,
+        data: &Value,
+    ) -> Vec<IrStreamEvent> {
+        let is_cut_short = end == ResponsesTerminalKind::Incomplete;
         let response = data.get("response");
         let mut out = Vec::new();
         if let Some(response) = response {
@@ -647,7 +656,7 @@ impl ResponsesStreamIn {
         open_slots.sort_unstable();
         for slot in open_slots {
             // The provider never finished this call.
-            if event_kind == "response.incomplete"
+            if is_cut_short
                 && let Some(state) = self.slots.get(&slot)
                 && state.kind == ResponsesSlotKind::FunctionCall
                 && !state.arguments_done
@@ -709,15 +718,6 @@ impl ResponsesStreamIn {
             }));
         }
 
-        let default_status = if event_kind == "response.incomplete" {
-            "incomplete"
-        } else {
-            "completed"
-        };
-        let status = response
-            .and_then(|r| r.get("status"))
-            .and_then(Value::as_str)
-            .unwrap_or(default_status);
         let incomplete_reason = response
             .and_then(|r| r.pointer("/incomplete_details/reason"))
             .and_then(Value::as_str);
@@ -727,9 +727,9 @@ impl ResponsesStreamIn {
                 ResponsesSlotKind::FunctionCall | ResponsesSlotKind::CustomToolCall
             )
         });
-        let reason = if status == "incomplete" && incomplete_reason == Some("content_filter") {
+        let reason = if is_cut_short && incomplete_reason == Some("content_filter") {
             IrStopReason::ContentFilter
-        } else if status == "incomplete" {
+        } else if is_cut_short {
             IrStopReason::MaxTokens
         } else if has_tool {
             IrStopReason::ToolUse

@@ -327,7 +327,7 @@ impl NativeSource {
             }
             self.facts.observe(dialect, &event);
             if self.facts.failed {
-                return Err(self.reply.reported(&event.data));
+                return Err(self.reply.reported(event.event.as_deref(), &event.data));
             }
             let merged = self.merge.push(event, &mut self.budget);
             if self.budget.is_exceeded() {

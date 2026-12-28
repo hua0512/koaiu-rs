@@ -134,7 +134,7 @@ assert_eq!(usage.count(Counter::Reasoning).reported(), None);
 | Question | Call |
 | --- | --- |
 | What did the provider report? | `count(counter)` is `Missing`, `Reported` or `Invalid`. `null` is missing. |
-| Do the counts cover the whole reply? | `is_final()`. It is false for a stream that broke off and for the placeholder at the start of a Messages stream. |
+| Were they reported at the end of the reply? | `is_final()`. It is false for a stream that broke off and for the placeholder at the start of a Messages stream. It does not show that the counts are complete or right. |
 | How many tokens are that? | `tokens()` puts each token in one bucket, or fails with the counter that is missing, invalid or contradicts the others. |
 
 A counter means the same for every format. `Input` includes both cache buckets and `Output` includes reasoning. All image counts are tokens and never the number of pictures. Later reports replace earlier ones and keep what they do not mention. A new input or output count without a total makes the old total void.
@@ -153,7 +153,7 @@ A client can send `previous_response_id` and only the new input. If the upstream
 | Check the tool results | `analyze_tool_output_continuation(&next).validate_inline()` |
 | Check encrypted items if another account can get them | `RequestReplay`, as [above](#checking-the-history) |
 
-Items are copied as they are, in their order. Instructions, tools and all other controls are those of the next request. Settings inside the input, such as `additional_tools` and `configuration_update`, are items and stay in the history, so a client that sends its `additional_tools` again has them twice. Failed and unfinished replies are refused. A reply that was cut short loses the calls that it did not finish.
+Items are copied as they are, in their order. Instructions, tools and all other controls are those of the next request. Settings inside the input, such as `additional_tools` and `configuration_update`, are items and stay in the history, so a client that sends its `additional_tools` again has them twice. Failed and unfinished replies are refused. If the event type and the status contradict each other, a failure in either one counts, and a status that is still running or unknown means that the reply is unfinished. A reply that was cut short loses the calls that it did not finish, and every `function_call` whose arguments are not a text with complete JSON.
 
 `apply` uses the history up and moves its items. Clone it if several requests can continue the same response. Who may continue a response, and for how long, is up to you.
 

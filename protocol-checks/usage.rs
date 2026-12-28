@@ -335,6 +335,27 @@ fn a_failed_reply_can_still_report_what_it_used() {
     }
 }
 
+/// An event that says the reply still runs does not make its counts final.
+#[test]
+fn counts_in_a_contradictory_last_event_are_not_final() {
+    let event = |kind: &str, status: &str| {
+        json!({"type":kind,"response":{"status":status,
+            "usage":{"input_tokens":12,"output_tokens":3,"total_tokens":15}}})
+    };
+    for (kind, status, is_final) in [
+        ("response.done", "queued", false),
+        ("response.completed", "in_progress", false),
+        ("response.completed", "paused", false),
+        ("response.done", "completed", true),
+        ("response.failed", "incomplete", true),
+        ("response.done", "canceled", true),
+    ] {
+        let usage = observe(RESPONSES, &[event(kind, status)]);
+        assert_eq!(usage.is_final(), is_final, "{kind} {status}");
+        assert_eq!(usage.tokens().unwrap().total(), 15, "{kind} {status}");
+    }
+}
+
 #[test]
 fn an_omitted_google_count_is_zero_only_with_a_second_sign() {
     let missing = Err(UsageError::Missing(Counter::Output));

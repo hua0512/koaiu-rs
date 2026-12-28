@@ -277,6 +277,119 @@ fn only_a_finished_reply_with_output_is_recorded() {
     );
 }
 
+/// The output is whole in all of these, so only the end can be the reason.
+#[test]
+fn a_last_event_that_contradicts_its_status_creates_no_history() {
+    let record = |kind: &str, status: &str| {
+        let mut reply = completed(json!([text("msg_1", "x")]));
+        reply["status"] = json!(status);
+        let event = json!({"type":kind,"response":reply});
+        ResponsesHistory::record(&json!({"input":"hello"}), &event)
+    };
+    for (kind, status) in [
+        ("response.done", "queued"),
+        ("response.done", "in_progress"),
+        ("response.done", "paused"),
+        ("response.completed", "in_progress"),
+        ("response.completed", "queued"),
+        ("response.incomplete", "in_progress"),
+        ("response.incomplete", "paused"),
+        ("response.in_progress", "completed"),
+        ("response.in_progress", "incomplete"),
+        ("response.queued", "incomplete"),
+    ] {
+        let result = record(kind, status);
+        assert_eq!(result, Err(HistoryError::Unfinished), "{kind} {status}");
+    }
+    for (kind, status) in [
+        ("response.failed", "incomplete"),
+        ("response.failed", "completed"),
+        ("response.failed", "in_progress"),
+        ("response.cancelled", "completed"),
+        ("response.canceled", "completed"),
+        ("response.cancelled", "incomplete"),
+        ("response.canceled", "queued"),
+        ("response.completed", "failed"),
+        ("response.done", "cancelled"),
+        ("response.done", "canceled"),
+        ("response.incomplete", "failed"),
+    ] {
+        let result = record(kind, status);
+        assert!(
+            matches!(result, Err(HistoryError::Failed(_))),
+            "{kind} {status}: {result:?}"
+        );
+    }
+    for (kind, status) in [
+        ("response.completed", "completed"),
+        ("response.done", "completed"),
+        ("response.done", "incomplete"),
+        ("response.completed", "incomplete"),
+        ("response.incomplete", "incomplete"),
+        ("response.incomplete", "completed"),
+    ] {
+        assert_eq!(record(kind, status).unwrap().items().len(), 2);
+    }
+}
+
+/// The API takes arguments back only as JSON text.
+#[test]
+fn an_interrupted_reply_repeats_a_function_call_only_with_whole_arguments() {
+    let message = text("msg_1", "wait");
+    let edit = json!({"type":"custom_tool_call","call_id":"c","name":"edit","input":"",
+        "status":"completed"});
+    let search = json!({"type":"tool_search_call","call_id":"t","status":"completed",
+        "arguments":{"query":"x"}});
+    let valid = call("ok", "{\"zone\":\"UTC\"}");
+    let with = |arguments: Value, status: Option<&str>| {
+        let mut item = call("bad", "");
+        item["arguments"] = arguments;
+        match status {
+            Some(status) => item["status"] = json!(status),
+            None => drop(item.as_object_mut().unwrap().remove("status")),
+        }
+        item
+    };
+    for arguments in [
+        json!({}),
+        json!({"zone":"UTC"}),
+        json!([]),
+        json!(7),
+        json!(true),
+        json!(null),
+        json!(""),
+        json!("  "),
+        json!("{\"zone\":"),
+        json!("{} {}"),
+        json!("zone"),
+    ] {
+        for status in [Some("completed"), None] {
+            let bad = with(arguments.clone(), status);
+            let output = json!([message, bad]);
+            for reply in [
+                cut_short(output.clone()),
+                json!({"type":"response.incomplete","response":cut_short(output.clone())}),
+                json!({"type":"response.done","response":{"id":"resp_1","output":output,
+                    "incomplete_details":{"reason":"max_output_tokens"}}}),
+            ] {
+                assert_eq!(kept(&reply), from_ref(&message), "{bad}");
+            }
+            // It is not the last item, and everything around it stays.
+            let output = json!([message, bad, valid, edit, bad, search]);
+            assert_eq!(
+                kept(&cut_short(output)),
+                [message.clone(), valid.clone(), edit.clone(), search.clone()],
+                "{bad}"
+            );
+            // A completed reply stays as the provider sent it.
+            assert_eq!(
+                kept(&completed(json!([message, bad]))),
+                [message.clone(), bad]
+            );
+        }
+    }
+}
+
 #[test]
 fn a_request_with_context_elsewhere_is_not_recorded() {
     let reply = completed(json!([text("msg_1", "x")]));
@@ -326,6 +439,7 @@ fn a_reply_that_was_cut_short_continues_without_its_unfinished_calls() {
         call("b", "{\"x\":"),
         without(call("b", "{\"x\":"), "status"),
         without(call("b", ""), "status"),
+        call("b", ""),
         edit(json!("incomplete")),
         without(edit(json!(null)), "status"),
         json!({"type":"web_search_call","id":"ws_1","status":"searching"}),
@@ -339,7 +453,6 @@ fn a_reply_that_was_cut_short_continues_without_its_unfinished_calls() {
     }
     for finished in [
         without(call("b", "{}"), "status"),
-        call("b", ""),
         edit(json!("completed")),
         json!({"type":"web_search_call","id":"ws_1","status":"failed"}),
         json!({"type":"tool_search_call","call_id":"t","status":"completed","arguments":{}}),

@@ -9,10 +9,78 @@ const RESPONSE_CANCELLED_CODE: &str = "response_cancelled";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ResponsesTerminalKind {
-    Failed,
+    Completed,
     Incomplete,
+    Failed,
     Cancelled,
+    /// An error outside of a response, or in one without a known status.
     Error,
+}
+
+impl ResponsesTerminalKind {
+    /// How a whole reply or one event ends the reply, or `None` if it does
+    /// not. `name` is the SSE event name, which can replace the type.
+    ///
+    /// The type and the status can contradict each other. A failure in either
+    /// one wins. Otherwise a status must be `completed` or `incomplete`, and
+    /// the type must be one that ends a reply, so neither can turn a reply
+    /// that is still running into a finished one. Some services leave out the
+    /// status. Then the type decides, unless the details have a reason why
+    /// the reply is incomplete.
+    #[must_use]
+    pub(crate) fn read(name: Option<&str>, value: &Value) -> Option<Self> {
+        let response = value.get("response").unwrap_or(value);
+        let kind = value.get("type").and_then(Value::as_str).map(str::trim);
+        let name = name.map(str::trim);
+        // A status that is not a text is an unknown one.
+        let status = response.get("status").filter(|status| !status.is_null());
+        let status = status.map(|status| status.as_str().unwrap_or_default().trim());
+
+        let events = [kind, name].into_iter().flatten();
+        let events = events.filter_map(|event| event.strip_prefix("response."));
+        for state in status.into_iter().chain(events) {
+            match state {
+                "failed" => return Some(Self::Failed),
+                "cancelled" | "canceled" => return Some(Self::Cancelled),
+                _ => {}
+            }
+        }
+        let has_error = |value: &Value| value.get("error").is_some_and(|error| !error.is_null());
+        let is_known = matches!(
+            status,
+            Some("completed" | "incomplete" | "in_progress" | "queued")
+        );
+        if [kind, name].contains(&Some("error"))
+            || !is_known && (has_error(value) || has_error(response))
+        {
+            return Some(Self::Error);
+        }
+        if !value.is_object() {
+            return None;
+        }
+
+        let reason = response.pointer("/incomplete_details/reason");
+        let has_reason = reason
+            .and_then(Value::as_str)
+            .is_some_and(|reason| !reason.trim().is_empty());
+        match (kind.or(name), status) {
+            (Some("response.completed" | "response.done"), None) if has_reason => {
+                Some(Self::Incomplete)
+            }
+            (Some("response.completed" | "response.done"), None | Some("completed"))
+            | (None, Some("completed")) => Some(Self::Completed),
+            (Some("response.incomplete"), None | Some("completed" | "incomplete"))
+            | (None | Some("response.completed" | "response.done"), Some("incomplete")) => {
+                Some(Self::Incomplete)
+            }
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn is_failure(self) -> bool {
+        matches!(self, Self::Failed | Self::Cancelled | Self::Error)
+    }
 }
 
 /// Terminal evidence from a Responses payload. The code and message can
@@ -23,93 +91,32 @@ pub(crate) struct ResponsesTerminal {
     pub kind: ResponsesTerminalKind,
     /// An error-envelope HTTP status, independent of the Response's string status.
     pub http_status: Option<u16>,
-    /// A trimmed provider code has at most 128 scalars. For an incomplete
-    /// response, the trimmed reason is limited to 128 scalars first, with
-    /// `unknown` as the fallback. The 20-scalar `response_incomplete:` prefix
-    /// is then added, so the complete code can contain up to 148 scalars.
+    /// A trimmed provider code of at most 128 scalars.
     pub code: String,
     /// A message of at most 1,024 Unicode scalar values.
     pub message: String,
 }
 
-/// Inspect an already parsed event or body for a non-success terminal.
+/// Describe the failure in a parsed event or body, by the rules of
+/// [`ResponsesTerminalKind::read`].
 #[must_use]
-pub(crate) fn classify_responses_terminal(value: &Value) -> Option<ResponsesTerminal> {
-    let event_type = value.get("type").and_then(Value::as_str).map(str::trim);
-    let response = value.get("response").unwrap_or(value);
-    let status = response
-        .get("status")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .or_else(|| event_type.and_then(|kind| kind.strip_prefix("response.")));
-
-    match status {
-        Some("failed") => {
-            let (code, message) = terminal_code_and_message(value);
-            return Some(ResponsesTerminal {
-                kind: ResponsesTerminalKind::Failed,
-                http_status: responses_error_http_status(value),
-                code,
-                message,
-            });
-        }
-        Some("incomplete") => {
-            let reason = response
-                .pointer("/incomplete_details/reason")
-                .and_then(Value::as_str)
-                .map(|reason| bounded_trim(reason, MAX_CODE_CHARS))
-                .filter(|reason| !reason.is_empty())
-                .unwrap_or_else(|| "unknown".to_owned());
-            return Some(ResponsesTerminal {
-                kind: ResponsesTerminalKind::Incomplete,
-                http_status: None,
-                code: format!("response_incomplete:{reason}"),
-                message: bounded_trim(
-                    &format!("upstream response was incomplete: {reason}"),
-                    MAX_MESSAGE_CHARS,
-                ),
-            });
-        }
-        Some("cancelled" | "canceled") => {
-            return Some(ResponsesTerminal {
-                kind: ResponsesTerminalKind::Cancelled,
-                http_status: None,
-                code: RESPONSE_CANCELLED_CODE.to_owned(),
-                message: "upstream response was cancelled".to_owned(),
-            });
-        }
-        Some("completed" | "done" | "in_progress" | "queued") => return None,
-        _ => {}
-    }
-
-    let has_error = value.get("error").is_some()
-        || (event_type.is_none() && value.pointer("/response/error").is_some());
-    if event_type != Some("error") && !has_error {
-        return None;
+pub(crate) fn responses_failure(name: Option<&str>, value: &Value) -> Option<ResponsesTerminal> {
+    let kind = ResponsesTerminalKind::read(name, value).filter(|kind| kind.is_failure())?;
+    if kind == ResponsesTerminalKind::Cancelled {
+        return Some(ResponsesTerminal {
+            kind,
+            http_status: None,
+            code: RESPONSE_CANCELLED_CODE.to_owned(),
+            message: "upstream response was cancelled".to_owned(),
+        });
     }
     let (code, message) = terminal_code_and_message(value);
     Some(ResponsesTerminal {
-        kind: ResponsesTerminalKind::Error,
+        kind,
         http_status: responses_error_http_status(value),
         code,
         message,
     })
-}
-
-/// Whether a whole reply or its last event stopped early. Some services send
-/// `response.done` with the reason for that but without a status.
-#[must_use]
-pub(crate) fn is_cut_short(value: &Value) -> bool {
-    let kind = value.get("type").and_then(Value::as_str);
-    let response = value.get("response").unwrap_or(value);
-    let text = |path| response.pointer(path).and_then(Value::as_str);
-    match (kind, text("/status")) {
-        (Some("response.incomplete"), _) | (_, Some("incomplete")) => true,
-        (Some("response.completed" | "response.done"), None) => {
-            text("/incomplete_details/reason").is_some_and(|reason| !reason.trim().is_empty())
-        }
-        _ => false,
-    }
 }
 
 /// Classifies accepted completions that produced no usable output or a refusal.
@@ -119,16 +126,10 @@ pub(crate) fn classify_responses_completion(
     value: &Value,
     emitted_output: bool,
 ) -> Option<ResponsesTerminal> {
-    let response = value.get("response").unwrap_or(value);
-    let completed = response.get("status").and_then(Value::as_str) == Some("completed")
-        || (matches!(
-            value.get("type").and_then(Value::as_str),
-            Some("response.completed" | "response.done")
-        ) && response.get("status").is_none_or(Value::is_null));
-    if !completed || is_cut_short(value) {
+    if ResponsesTerminalKind::read(None, value) != Some(ResponsesTerminalKind::Completed) {
         return None;
     }
-    match ResponsesOutput::read(response) {
+    match ResponsesOutput::read(value) {
         ResponsesOutput::Refused => Some(ResponsesTerminal {
             kind: ResponsesTerminalKind::Incomplete,
             http_status: None,

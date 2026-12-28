@@ -70,9 +70,12 @@ impl ResponsesHistory {
     ///
     /// A reply that was cut short can still continue. Calls that it did not
     /// finish are left out, since nobody could run them, and so is reasoning
-    /// that led to nothing else. This can leave only the request. An explicit
-    /// status of `completed` vouches for the whole output, so then nothing
-    /// is left out.
+    /// that led to nothing else. This can leave only the request. A
+    /// `function_call` stays only if its arguments are a text with complete
+    /// JSON, even if its own status is `completed`.
+    ///
+    /// Nothing is left out of a reply with the status `completed`, unless its
+    /// event says that it was cut short.
     ///
     /// Some services stream the output but leave it out of the last event,
     /// which is an error here. Pass every event of a stream through
@@ -120,8 +123,8 @@ impl ResponsesHistory {
         let sent = items.len();
         let is_whole = !is_cut_short && response["status"] == "completed";
         for (index, item) in output.iter().enumerate() {
-            let can_be_cut = is_cut_short && index + 1 == output.len();
-            if is_whole || !is_unfinished_call(item, can_be_cut) {
+            let is_last = index + 1 == output.len();
+            if is_whole || !is_unfinished_call(item, is_cut_short, is_last) {
                 items.push(item.clone());
             }
         }
@@ -264,9 +267,9 @@ fn input_items(input: Option<&mut Value>) -> Result<Vec<Value>, HistoryError> {
     }
 }
 
-/// Whether the reply contains this call only in part. `can_be_cut` says that
-/// the reply could have stopped inside of this item.
-fn is_unfinished_call(item: &Value, can_be_cut: bool) -> bool {
+/// Whether the reply contains this call only in part, or not in a form that
+/// can be sent back after the reply was cut short.
+fn is_unfinished_call(item: &Value, is_cut_short: bool, is_last: bool) -> bool {
     let text = |field| item.get(field).and_then(Value::as_str);
     let kind = text("type").unwrap_or_default();
     if !is_tool_call_context_item_type(kind) && !kind.ends_with("_call") {
@@ -277,12 +280,16 @@ fn is_unfinished_call(item: &Value, can_be_cut: bool) -> bool {
         return true;
     }
     match item.get("arguments") {
+        // The calls of such a reply have to prove that they are whole.
+        arguments if is_cut_short && kind == "function_call" => {
+            arguments.and_then(Value::as_str).is_none_or(is_unfinished)
+        }
         // A completed call without arguments can leave the text empty.
         Some(Value::String(text)) if text.is_empty() => status.is_none(),
         Some(Value::String(text)) => is_unfinished(text),
         None | Some(Value::Null) if matches!(kind, "function_call" | "mcp_call") => true,
         // Free text has no visible end, so only a later item proves it.
-        None | Some(Value::Null) => status.is_none() && can_be_cut,
+        None | Some(Value::Null) => status.is_none() && is_cut_short && is_last,
         Some(_) => false,
     }
 }

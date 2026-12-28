@@ -7,9 +7,7 @@ use crate::{
     dialects::responses::{
         self, Item, KnownItem, MessageContent, is_server_side_custom_tool_call,
         normalizer::{json_timestamp_u64, unix_timestamp},
-        terminal::{
-            ResponsesTerminalKind, classify_responses_terminal, is_statusless_request_error,
-        },
+        terminal::{is_statusless_request_error, responses_failure},
     },
     ir::{
         IrAnnotation, IrCallSignature, IrOutputItem, IrOutputPart, IrOutputToolCall,
@@ -29,8 +27,7 @@ pub(crate) fn decode_response(
     projection: crate::translate::ReplayProjection,
 ) -> Result<IrResponse> {
     let statusless_request_error = is_statusless_request_error(&value);
-    let terminal =
-        classify_responses_terminal(&value).filter(|t| t.kind != ResponsesTerminalKind::Incomplete);
+    let terminal = responses_failure(None, &value);
     // Read the counts here, because the typed response turns missing ones into zero.
     let mut counts = Readings::default();
     if let Some(usage) = value.get("usage") {

@@ -340,3 +340,74 @@ fn converted_streams_and_replies_report_the_same_failure() {
         }
     }
 }
+
+/// A type and a status can contradict each other. A failure in either one
+/// wins, and only a status that agrees or is missing lets a type end a reply.
+#[test]
+fn a_responses_type_and_status_end_a_reply_only_together() {
+    // C completed, I incomplete, F failed, X cancelled, - has not ended.
+    let grid = [
+        (Some("response.completed"), "CCCIFXX----"),
+        (Some("response.done"), "CCCIFXX----"),
+        (Some("response.incomplete"), "IIIIFXX----"),
+        (Some("response.failed"), "FFFFFXXFFFF"),
+        (Some("response.cancelled"), "XXXXFXXXXXX"),
+        (Some("response.canceled"), "XXXXFXXXXXX"),
+        (Some("response.created"), "----FXX----"),
+        (Some("response.queued"), "----FXX----"),
+        (Some("response.in_progress"), "----FXX----"),
+        // A whole reply has no type.
+        (None, "--CIFXX----"),
+    ];
+    let statuses = [
+        None,
+        Some(json!(null)),
+        Some(json!("completed")),
+        Some(json!("incomplete")),
+        Some(json!("failed")),
+        Some(json!("cancelled")),
+        Some(json!("canceled")),
+        Some(json!("in_progress")),
+        Some(json!("queued")),
+        Some(json!("paused")),
+        Some(json!(7)),
+    ];
+    for (kind, expected) in grid {
+        for (status, expected) in statuses.iter().zip(expected.chars()) {
+            let mut value = json!({"id":"r","error":null,"output":[{"type":"message",
+                "role":"assistant","content":[{"type":"output_text","text":"x"}]}]});
+            if let Some(status) = status {
+                value["status"] = status.clone();
+            }
+            if let Some(kind) = kind {
+                value = json!({"type":kind,"response":value});
+            }
+            let end = match Terminal::read(RESPONSES, &value) {
+                None => '-',
+                Some(Terminal::Completed) => 'C',
+                Some(Terminal::Incomplete { .. }) => 'I',
+                Some(Terminal::Failed(failure)) if failure.kind == FailureKind::Cancelled => 'X',
+                Some(Terminal::Failed(_)) => 'F',
+                Some(_) => '?',
+            };
+            assert_eq!(end, expected, "{kind:?} {status:?}");
+        }
+    }
+
+    // An error says more than a missing status, but not more than one.
+    let mut event = json!({"type":"response.done","response":{"id":"r","output":[],
+        "error":{"code":"server_error","message":"m"}}});
+    let Some(Terminal::Failed(failure)) = Terminal::read(RESPONSES, &event) else {
+        panic!("not a failure");
+    };
+    assert_eq!(failure.code.as_deref(), Some("server_error"));
+    event["response"]["status"] = json!("completed");
+    assert_eq!(Terminal::read(RESPONSES, &event), Some(Terminal::Completed));
+    // An item has a status of its own.
+    for status in ["completed", "incomplete"] {
+        let item = json!({"type":"message","status":status});
+        let event = json!({"type":"response.output_item.done","item":item});
+        assert_eq!(Terminal::read(RESPONSES, &item), None);
+        assert_eq!(Terminal::read(RESPONSES, &event), None);
+    }
+}
