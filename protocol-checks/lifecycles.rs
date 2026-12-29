@@ -43,6 +43,55 @@ fn whole_reply(pair: DialectPair, body: &Value) -> Option<Value> {
     Some(serde_json::from_slice(&out).unwrap())
 }
 
+/// The provider says of a free-form call that it is unfinished. Its object
+/// can be whole, break off or lack the input, and the next call is complete.
+#[test]
+fn an_unfinished_custom_call_is_marked_with_any_object() {
+    let route = pair(RESPONSES, MESSAGES);
+    let reply = |object: &str| {
+        let calls = [
+            call("c1", "patch", object),
+            call("c2", "patch", r#"{"input":"next"}"#),
+        ];
+        reply(calls, Stop::Tools)
+    };
+    for (object, shown) in [
+        (r#"{"input":"one"}"#, "one"),
+        ("{}", ""),
+        (r#"{"other":"one"}"#, ""),
+        (r#"{"input":"on"#, "on"),
+    ] {
+        let expected = [(shown, "incomplete"), ("next", "completed")];
+        let sent = reply(object);
+        let mut wire = events(MESSAGES, &sent, Shape::Deltas(4));
+        let mut stops = wire
+            .iter_mut()
+            .filter(|e| e["type"] == "content_block_stop" && e["index"] == 0);
+        stops.next().unwrap()["incomplete"] = true.into();
+        let (run, collected) = deliver(route, &sse(&wire, Spelling::Plain), object);
+        assert_eq!(run.error, None, "{object}");
+        let events = payloads(run.out.as_bytes());
+        let ends = events
+            .iter()
+            .filter(|e| e["type"] == "response.output_item.done");
+        let ends: Vec<_> = ends.map(|event| &event["output_index"]).collect();
+        assert_eq!(ends, [1], "{object}");
+        let last = &events.last().unwrap()["response"];
+        assert_eq!(inputs(last), expected, "{object}");
+        assert_eq!(inputs(&collected.unwrap()), expected, "{object}");
+        if is_cut_off(object) {
+            continue;
+        }
+        let mut body = whole(MESSAGES, &sent);
+        body["content"][0]["incomplete"] = true.into();
+        assert_eq!(
+            inputs(&whole_reply(route, &body).unwrap()),
+            expected,
+            "{object}"
+        );
+    }
+}
+
 /// The input and the status of each custom call.
 fn inputs(reply: &Value) -> Vec<(&str, &str)> {
     let items = reply["output"].as_array().unwrap().iter();

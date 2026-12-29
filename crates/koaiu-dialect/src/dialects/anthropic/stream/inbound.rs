@@ -10,7 +10,10 @@ use serde_json::Value;
 
 use crate::{
     Dialect, DialectError, Result,
-    dialects::anthropic::{self, codec::anthropic_citations_to_annotations},
+    dialects::anthropic::{
+        self, codec::anthropic_citations_to_annotations, event_says_unfinished,
+        types::is_unfinished_call,
+    },
     ir::{
         IrAnnotation, IrReasoningReplay, IrStopReason, ReturnContext,
         stream::{FastDeltaFacts, IrStreamEvent, OutboundStream},
@@ -47,12 +50,16 @@ struct OpenAnthropicBlock {
     reasoning_details: Option<Value>,
     citations: Vec<Value>,
     retained_bytes: usize,
+    /// The provider itself said so.
+    is_unfinished: bool,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct AnthropicStreamIn {
     projection: crate::translate::ReplayProjection,
     return_context: ReturnContext,
+    message_id: Option<String>,
+    /// The JSON of a call breaks off, and the provider did not say why.
     truncated_tool: bool,
     // At most one deferred seed per bounded, unique call ID.
     empty_tools: Vec<usize>,
@@ -91,7 +98,7 @@ impl AnthropicStreamIn {
         };
         Ok(match kind {
             Some("ping") => vec![IrStreamEvent::Ping],
-            Some("message_start") => self.on_message_start(&event.data),
+            Some("message_start") => self.on_message_start(&event.data)?,
             Some("content_block_start") => self.on_block_start(&event.data)?,
             Some("content_block_delta") => self.on_block_delta(&event.data)?,
             Some("content_block_stop") => self.on_block_stop(&event.data)?,
@@ -208,13 +215,20 @@ impl AnthropicStreamIn {
         out
     }
 
-    fn on_message_start(&mut self, data: &Value) -> Vec<IrStreamEvent> {
+    fn on_message_start(&mut self, data: &Value) -> Result<Vec<IrStreamEvent>> {
         let message = data.get("message");
-        let id = message
-            .and_then(|m| m.get("id"))
-            .and_then(Value::as_str)
-            .unwrap_or("resp_stream")
-            .to_owned();
+        let id = message.and_then(|m| m.get("id")).and_then(Value::as_str);
+        if let Some(id) = id.filter(|id| !id.is_empty()) {
+            // The client already has a part of this message, and nothing shows
+            // how much of it comes again.
+            if self.next_slot > 0 && self.message_id.as_deref() == Some(id) {
+                return Err(DialectError::UnexpectedShape(
+                    "anthropic message started again",
+                ));
+            }
+            self.message_id = Some(id.to_owned());
+        }
+        let id = id.unwrap_or("resp_stream").to_owned();
         let model = message
             .and_then(|m| m.get("model"))
             .and_then(Value::as_str)
@@ -228,12 +242,12 @@ impl AnthropicStreamIn {
         if let Some(usage) = message.and_then(|m| m.get("usage")) {
             anthropic::WireUsage::observe_counts(&mut self.usage, usage);
         }
-        vec![IrStreamEvent::Start {
+        Ok(vec![IrStreamEvent::Start {
             id,
             model,
             created_at: None,
             service_tier,
-        }]
+        }])
     }
 
     fn charge_bytes(&mut self, len: usize) -> Result<()> {
@@ -278,6 +292,7 @@ impl AnthropicStreamIn {
             "thinking" => AnthropicBlockKind::Thinking,
             "tool_use" => AnthropicBlockKind::ToolUse,
             "web_search_tool_result" => AnthropicBlockKind::WebSearchResult,
+            _ if block.is_some_and(is_unfinished_call) => AnthropicBlockKind::ToolUse,
             _ if block.is_some_and(is_web_search_server_call) => AnthropicBlockKind::WebSearch,
             _ => return Ok(Vec::new()),
         };
@@ -406,6 +421,7 @@ impl AnthropicStreamIn {
                 reasoning_details: initial_details.clone(),
                 citations: initial_citations,
                 retained_bytes: initial_bytes,
+                is_unfinished: data.as_object().is_some_and(event_says_unfinished),
             },
         );
 
@@ -634,6 +650,10 @@ impl AnthropicStreamIn {
             return Ok(Vec::new());
         };
         self.release_bytes(open.retained_bytes);
+        open.is_unfinished |= data.as_object().is_some_and(event_says_unfinished);
+        if open.is_unfinished && open.kind == AnthropicBlockKind::ToolUse {
+            return Ok(self.end_unfinished_call(open));
+        }
         let wrapped = self.return_context.wraps_arguments(&open.name);
         let emit_seed = open.pending_input.is_some() || wrapped;
         if let Some(input) = open.pending_input.take() {
@@ -657,7 +677,7 @@ impl AnthropicStreamIn {
                     Ok(input) => input,
                     // Like a tool call, it can end where the reply does.
                     Err(error) if error.is_eof() => {
-                        self.truncated_tool = true;
+                        self.truncated_tool |= !open.is_unfinished;
                         Value::Null
                     }
                     Err(_) => {
@@ -782,6 +802,27 @@ impl AnthropicStreamIn {
         Ok(out)
     }
 
+    /// End a call that the provider says it did not finish. Its input is not
+    /// checked, because no client may run it.
+    fn end_unfinished_call(&self, open: OpenAnthropicBlock) -> Vec<IrStreamEvent> {
+        let slot = open.slot;
+        let is_seed = open.pending_input.is_some();
+        let input = open.pending_input.unwrap_or(open.content);
+        // The client already has the deltas, unless they were in a wrapper.
+        let unsent = if self.return_context.wraps_arguments(&open.name) {
+            let envelope = serde_json::from_str(&input).unwrap_or_default();
+            let arguments = self.return_context.unwrap_arguments(&open.name, &envelope);
+            arguments.ok()
+        } else {
+            Some(input).filter(|input| is_seed && input != "{}")
+        };
+        let unsent = unsent.map(|delta| IrStreamEvent::ToolCallArgsDelta { slot, delta });
+        unsent
+            .into_iter()
+            .chain([IrStreamEvent::ToolCallIncomplete { slot }])
+            .collect()
+    }
+
     fn on_message_delta(&mut self, data: &Value) -> Vec<IrStreamEvent> {
         if let Some(reason) = data.pointer("/delta/stop_reason").and_then(Value::as_str) {
             self.stop_reason = Some(reason.to_owned());
@@ -805,16 +846,8 @@ impl AnthropicStreamIn {
                 "anthropic message stopped with open blocks",
             ));
         }
-        let reason = match self.stop_reason.as_deref() {
-            Some("refusal") => IrStopReason::ContentFilter,
-            Some("max_tokens" | "model_context_window_exceeded" | "schema_enforcement_failed") => {
-                IrStopReason::MaxTokens
-            }
-            Some("tool_use") => IrStopReason::ToolUse,
-            Some("pause_turn") => IrStopReason::PauseTurn,
-            Some("compaction") => IrStopReason::Compaction,
-            _ => IrStopReason::EndTurn,
-        };
+        let reason = self.stop_reason.as_deref();
+        let reason = reason.map_or(IrStopReason::EndTurn, anthropic::stop_reason);
         if self.truncated_tool && !reason.stops_early() {
             return Err(DialectError::UnexpectedShape(
                 "incomplete anthropic tool input",

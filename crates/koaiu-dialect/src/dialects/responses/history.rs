@@ -1,16 +1,19 @@
 //! Replayable history for a provider that does not store responses.
 
-use std::{fmt, mem};
+use std::{collections::HashSet, fmt, mem};
 
 use serde_json::{Value, json};
 
 use super::{
-    normalizer::LOST_OUTPUT, terminal::ResponsesOutput, types::is_tool_call_context_item_type,
+    normalizer::LOST_OUTPUT,
+    terminal::ResponsesOutput,
+    types::{client_call_id, is_marked_call, is_tool_call_context_item_type},
 };
 use crate::{
     Dialect,
+    ir::tool_history::{KeptItems, Role},
     terminal::{Failure, Terminal},
-    tools::arguments::is_unfinished,
+    tools::arguments::{INCOMPLETE, is_unfinished},
 };
 
 /// The items that a following request must repeat if the upstream does not
@@ -74,8 +77,17 @@ impl ResponsesHistory {
     /// `function_call` stays only if its arguments are a text with complete
     /// JSON, even if its own status is `completed`.
     ///
-    /// Nothing is left out of a reply with the status `completed`, unless its
-    /// event says that it was cut short.
+    /// A reply with the status `completed` loses only the calls that say of
+    /// themselves that they are `incomplete`, if the client would have to
+    /// answer them, and their reasoning. All other items stay, whatever their
+    /// arguments or status are, unless the event says that the reply was cut
+    /// short.
+    ///
+    /// A call that would be left out stays if another one has the same ID, with
+    /// the status `incomplete` and otherwise as it was. Only this shows that a
+    /// result for the ID may not belong to the other call. The check after
+    /// [`Self::apply`] then refuses such a result. The items of the request
+    /// stay in any case.
     ///
     /// Some services stream the output but leave it out of the last event,
     /// which is an error here. Pass every event of a stream through
@@ -120,20 +132,11 @@ impl ResponsesHistory {
         }
 
         let mut items = input_items(request.get("input").cloned().as_mut())?;
-        let sent = items.len();
         let is_whole = !is_cut_short && response["status"] == "completed";
-        for (index, item) in output.iter().enumerate() {
-            let is_last = index + 1 == output.len();
-            if is_whole || !is_unfinished_call(item, is_cut_short, is_last) {
-                items.push(item.clone());
-            }
-        }
-        while !is_whole
-            && items.len() > sent
-            && items.last().is_some_and(|item| item["type"] == "reasoning")
-        {
-            // A provider rejects reasoning without the item that it led to.
-            items.pop();
+        if is_whole && !output.iter().any(is_marked) {
+            items.extend_from_slice(output);
+        } else {
+            items = append_finished(items, output, is_whole, is_cut_short);
         }
         Ok(Self {
             response_id: response_id.to_owned(),
@@ -179,7 +182,8 @@ impl ResponsesHistory {
     }
 
     /// Restore a history that you stored. Fails without a response ID, or if
-    /// an item is not an object.
+    /// an item is not an object. Nothing else is checked, so the items have to
+    /// be what [`Self::into_parts`] returned.
     pub fn from_parts(response_id: String, items: Vec<Value>) -> Result<Self, HistoryError> {
         if response_id.trim().is_empty() {
             return Err(HistoryError::MissingResponseId);
@@ -190,7 +194,13 @@ impl ResponsesHistory {
         Ok(Self { response_id, items })
     }
 
-    /// The ID and the items, to store them.
+    /// The ID and the items, to store them. Keep the items whole and in their
+    /// order.
+    ///
+    /// `type`, `call_id` and `status` tell which call a result belongs to and
+    /// whether the call can have one. An `incomplete` call without its
+    /// `status` looks like a complete one, and nothing here can detect that.
+    /// The other fields are what the provider needs to continue.
     #[must_use]
     pub fn into_parts(self) -> (String, Vec<Value>) {
         (self.response_id, self.items)
@@ -265,6 +275,64 @@ fn input_items(input: Option<&mut Value>) -> Result<Vec<Value>, HistoryError> {
         Some(Value::Array(items)) if items.iter().all(Value::is_object) => Ok(mem::take(items)),
         Some(_) => Err(HistoryError::Malformed("input")),
     }
+}
+
+fn is_marked(item: &Value) -> bool {
+    item.as_object().is_some_and(is_marked_call)
+}
+
+/// Append the output of a reply that has unfinished calls, or can have some.
+fn append_finished(
+    items: Vec<Value>,
+    output: &[Value],
+    is_whole: bool,
+    is_cut_short: bool,
+) -> Vec<Value> {
+    let unfinished = output.iter().enumerate().map(|(index, item)| {
+        let is_last = index + 1 == output.len();
+        is_marked(item) || !is_whole && is_unfinished_call(item, is_cut_short, is_last)
+    });
+    let unfinished: Vec<bool> = unfinished.collect();
+    let with_id = |is_unfinished: bool| {
+        let output = output.iter().zip(&unfinished);
+        let output = output.filter(move |(_, flag)| **flag == is_unfinished);
+        output.filter_map(|(item, _)| client_call_id(item))
+    };
+    // Without the item of such a call, a result for it would go to the other
+    // call with its ID.
+    let ids: HashSet<&str> = with_id(true).collect();
+    let mut shared = HashSet::new();
+    if !ids.is_empty() {
+        shared.extend(with_id(false).filter(|id| ids.contains(id)));
+        let sent = items.iter().filter(|item| !is_marked(item));
+        shared.extend(sent.filter_map(|item| ids.get(client_call_id(item)?).copied()));
+    }
+    let is_reasoning = |item: &Value| item["type"] == "reasoning";
+    let sent = items.len();
+    let mut kept = KeptItems::after(items);
+    for (item, is_unfinished) in output.iter().zip(&unfinished) {
+        if *is_unfinished && client_call_id(item).is_none_or(|id| !shared.contains(id)) {
+            kept.leave_out_call();
+            continue;
+        }
+        let role = if is_reasoning(item) {
+            Role::Reasoning
+        } else {
+            Role::Output
+        };
+        let mut item = item.clone();
+        if *is_unfinished {
+            // Nothing else in the history shows that the reply was cut short.
+            item["status"] = INCOMPLETE.into();
+        }
+        kept.push(item, role);
+    }
+    let mut items = kept.finish();
+    while !is_whole && items.len() > sent && items.last().is_some_and(is_reasoning) {
+        // A provider rejects reasoning without the item that it led to.
+        items.pop();
+    }
+    items
 }
 
 /// Whether the reply contains this call only in part, or not in a form that

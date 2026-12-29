@@ -527,32 +527,47 @@ fn messages_searches_stay_out_of_a_json_answer() {
 /// The reply can end while the model still writes the query.
 #[test]
 fn a_search_that_is_cut_off_is_a_partial_stop() {
-    let events = |stop: &str| {
-        [
+    let events = |stop: &str, query: &str, is_marked: bool| {
+        let mut events = [
             json!({"type":"message_start","message":{"id":"r1","type":"message",
                 "role":"assistant","model":"weather","content":[],
                 "usage":{"input_tokens":3,"output_tokens":0}}}),
             json!({"type":"content_block_start","index":0,"content_block":
                 {"type":"server_tool_use","id":"srvtoolu_a","name":"web_search","input":{}}}),
             json!({"type":"content_block_delta","index":0,"delta":
-                {"type":"input_json_delta","partial_json":"{\"query\":\"ra"}}),
+                {"type":"input_json_delta","partial_json":query}}),
             json!({"type":"content_block_stop","index":0}),
             json!({"type":"message_delta","delta":{"stop_reason":stop},
                 "usage":{"output_tokens":4}}),
             json!({"type":"message_stop"}),
-        ]
+        ];
+        if is_marked {
+            events[3]["incomplete"] = true.into();
+        }
+        sse(&events, Spelling::Named)
     };
+    let cut = r#"{"query":"ra"#;
     for pair in clients_of(MESSAGES) {
-        let wire = sse(&events("max_tokens"), Spelling::Named);
+        let wire = events("max_tokens", cut, false);
         let seen = collect(native(pair.client), &stream(pair, &wire));
         assert!(!seen.to_string().contains("[Web search"), "{seen}");
         if pair.client == RESPONSES {
             assert_eq!(seen["output"][0]["status"], "failed", "{seen}");
         }
         // Without such a reason the input is broken.
-        let wire = sse(&events("end_turn"), Spelling::Named);
+        let wire = events("end_turn", cut, false);
         let run = convert_all_widths(pair, &wire, "a broken query");
         assert!(run.error.is_some() && !run.outcome.succeeded());
+        // The provider can also say it of the search alone.
+        let wire = events("end_turn", cut, true);
+        let run = convert_all_widths(pair, &wire, "an unfinished query");
+        assert!(run.error.is_none() && run.outcome.succeeded());
+    }
+    // The client does not run a search, so a whole one stays in the reply.
+    for (query, blocks) in [(cut, 0), (r#"{"query":"rain"}"#, 1)] {
+        let wire = events("end_turn", query, true);
+        let kept = collect(native(MESSAGES), &wire);
+        assert_eq!(kept["content"].as_array().unwrap().len(), blocks, "{kept}");
     }
 }
 

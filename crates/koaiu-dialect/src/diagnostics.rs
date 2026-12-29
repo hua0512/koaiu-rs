@@ -107,13 +107,14 @@ pub enum Omission {
     /// withheld because the client chooses them.
     Unrecognized(usize),
     /// Number of tool calls without a result after them. Messages, Chat
-    /// Completions and GenerateContent require one for every call.
+    /// Completions and GenerateContent require one for every call. For any
+    /// upstream, this includes calls that the history marks as unfinished.
     UnansweredCalls(usize),
     /// Number of tool calls that have no name.
     MalformedCalls(usize),
     /// Number of tool results without a call before them. This includes the
-    /// results of malformed calls, and messages with the role of a tool that
-    /// do not say which call they answer.
+    /// results of malformed and of unfinished calls, and messages with the
+    /// role of a tool that do not say which call they answer.
     UnmatchedResults(usize),
     /// Number of results that repeat, in every detail, the one that their call
     /// already has. A result that differs from it is an error instead.

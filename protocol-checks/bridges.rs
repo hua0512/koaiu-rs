@@ -666,7 +666,7 @@ fn a_call_without_arguments_is_the_same_in_both_forms() {
                 let from_whole = normal(read_whole(client, &body)).parts;
                 let expected = match client {
                     _ if is_done => vec![call("c1", "tides", "{}")],
-                    CHAT | RESPONSES => vec![call("c1", "tides", "")],
+                    RESPONSES => vec![call("c1", "tides", "")],
                     _ => Vec::new(),
                 };
                 assert_eq!(from_whole, expected, "{context}");

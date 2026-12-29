@@ -586,6 +586,9 @@ pub(crate) struct IrToolCall {
     pub namespace: Option<String>,
     pub kind: IrToolCallKind,
     pub arguments: IrToolArguments,
+    /// The history says that the model never finished this call. No other
+    /// history can say so, and no result belongs to it.
+    pub is_unfinished: bool,
     pub execution_is_client: bool,
     pub thought_signature: Option<IrCallSignature>,
     pub thought_signature_path: Option<String>,

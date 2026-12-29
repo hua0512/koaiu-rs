@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     DialectError, Result,
-    dialects::anthropic::{self, ContentBlock, KnownBlock},
+    dialects::anthropic::{self, ContentBlock, KnownBlock, says_unfinished},
     ir::{
         IrAnnotation, IrCallSignature, IrOutputItem, IrOutputPart, IrOutputToolCall,
         IrReasoningReplay, IrResponse, IrStopReason, IrWebSearchHit,
@@ -17,11 +17,7 @@ use crate::{
         MessagesSearch, MessagesSearches, is_web_search_server_call, messages_search_query,
     },
 };
-pub(crate) fn decode_response(
-    mut value: Value,
-    target: crate::Dialect,
-    reply: &ResponseTranslator,
-) -> Result<IrResponse> {
+pub(crate) fn decode_response(mut value: Value, reply: &ResponseTranslator) -> Result<IrResponse> {
     // Null counters are absent. Leave every other value for typed validation.
     if let Some(usage) = value.get_mut("usage").and_then(Value::as_object_mut) {
         usage.retain(|_, v| !v.is_null());
@@ -47,16 +43,8 @@ pub(crate) fn decode_response(
     let mut resp: anthropic::Response = serde_json::from_value(value)
         .map_err(|_| DialectError::UnexpectedShape("anthropic response"))?;
     anthropic::types::check_tool_blocks(&mut resp.content)?;
-    let stop_reason = match resp.stop_reason.as_deref() {
-        Some("max_tokens" | "model_context_window_exceeded" | "schema_enforcement_failed") => {
-            IrStopReason::MaxTokens
-        }
-        Some("refusal") => IrStopReason::ContentFilter,
-        Some("tool_use") => IrStopReason::ToolUse,
-        Some("pause_turn") => IrStopReason::PauseTurn,
-        Some("compaction") => IrStopReason::Compaction,
-        _ => IrStopReason::EndTurn,
-    };
+    let stop_reason = resp.stop_reason.as_deref();
+    let stop_reason = stop_reason.map_or(IrStopReason::EndTurn, anthropic::stop_reason);
 
     let mut outputs = Vec::new();
     let mut searches = MessagesSearches::default();
@@ -126,27 +114,26 @@ pub(crate) fn decode_response(
                 input,
                 extra,
             }) => {
-                let cutoff =
-                    stop_reason.stops_early() && input.as_object().is_some_and(Map::is_empty);
-                let arguments = if cutoff {
+                let is_marked = says_unfinished(&extra);
+                let is_empty = input.as_object().is_some_and(Map::is_empty);
+                let is_unfinished = is_marked || stop_reason.stops_early() && is_empty;
+                let arguments = if is_unfinished && is_empty {
                     String::new()
                 } else {
-                    reply.return_context.unwrap_arguments(&name, &input)?
+                    let arguments = reply.return_context.unwrap_arguments(&name, &input);
+                    // A wrapper that breaks off has no arguments to show.
+                    arguments.or_else(|error| is_marked.then(String::new).ok_or(error))?
                 };
                 let thought_signature = reply
                     .replay_projection()
                     .tool_signature(extra.get("thought_signature"))?;
-                // Only Responses can mark an individual call as incomplete.
-                if cutoff && target != crate::Dialect::OpenAiResponses {
-                    continue;
-                }
                 outputs.push(IrOutputItem::ToolCall(IrOutputToolCall {
                     item_id: None,
                     call_id: id,
                     name,
                     arguments,
                     thought_signature,
-                    status: cutoff.then(|| INCOMPLETE.to_owned()),
+                    status: is_unfinished.then(|| INCOMPLETE.to_owned()),
                 }));
             }
             ContentBlock::Known(KnownBlock::ToolResult { .. }) => {}

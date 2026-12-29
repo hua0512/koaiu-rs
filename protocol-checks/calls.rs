@@ -63,9 +63,16 @@ impl Kind {
         handler.with_options(koaiu_dialect::ResponseOptions::default().with_created_at(1))
     }
 
-    /// The arguments of a function that carries the text of a call.
+    /// The arguments of a function that carries the text of a call. A client
+    /// can never run those of an unfinished one, also if the text looks whole
+    /// or is empty.
     fn carried(self, text: &str, is_whole: bool) -> String {
         if self == Function {
+            let text = match text {
+                text if is_whole || !text.is_empty() && wire::is_cut_off(text) => text,
+                "" => "{",
+                text => text.strip_suffix('}').unwrap(),
+            };
             return text.to_owned();
         }
         let whole = json!({ "input": text }).to_string();
@@ -203,13 +210,14 @@ fn chat_reply(kind: Kind, events: &[Value]) -> Result<Calls, Calls> {
             _ => whole["status"] == "completed",
         };
         let call_id = item["call_id"].as_str().unwrap();
+        let is_misleading = text.is_empty() || !wire::is_cut_off(text);
+        let text = kind.carried(text, is_whole);
         // Chat cannot say that this call is unfinished. What a live client
         // already has stays there, but no whole reply shows it.
-        if kind == Function && !is_whole && !wire::is_cut_off(text) {
+        if kind == Function && !is_whole && is_misleading {
             live.retain(|(id, shown)| id != call_id || !text.starts_with(shown));
             return None;
         }
-        let text = kind.carried(text, is_whole);
         // Chat has no complete call without arguments.
         let text = if text.is_empty() && is_whole {
             "{}"
@@ -727,12 +735,12 @@ fn only_an_end_is_evidence_of_how_a_call_ended() {
         }
         // Without an end the last status counts, also for whole arguments.
         let events = [start, text, last("completed", &[cut(TEXTS[0])])];
-        let expected = calls(&[(0, kind.carried(TEXTS[0], kind == Function))]);
+        let expected = calls(&[(0, kind.carried(TEXTS[0], false))]);
         assert_eq!(chat_reply(kind, &events), Ok(expected));
     }
     for place in [json!("{}"), json!({})] {
         let start = added(0, &with(item(Function, 0, ""), "arguments", place));
-        for (status, text) in [("completed", "{}"), ("incomplete", "")] {
+        for (status, text) in [("completed", "{}"), ("incomplete", "{")] {
             let seen = chat_reply(Function, &[start.clone(), last(status, &[])]);
             assert_eq!(seen, Ok(calls(&[(0, text.to_owned())])), "{status}");
         }
@@ -1952,11 +1960,13 @@ fn whole_arguments_do_not_complete_an_unfinished_call() {
                     pieces.collect::<String>()
                 };
                 let left = if is_whole { Some(text) } else { left };
+                let is_left = left.is_some();
                 let is_shown = if client == GEMINI {
                     is_whole
                 } else {
+                    let left = left.map(|left| Function.carried(left, client != CHAT || is_whole));
                     assert_eq!(live(&run.out), left.unwrap_or_default(), "{context}");
-                    left.is_some()
+                    is_left
                 };
                 assert_eq!(run.out.contains(NAMES[0]), is_shown, "{context}");
                 if client == MESSAGES {

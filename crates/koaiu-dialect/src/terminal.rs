@@ -23,7 +23,7 @@ use serde_json::{Map, Value, json};
 use crate::{
     Dialect,
     dialects::{
-        anthropic::error_type_for_code,
+        anthropic::{self, error_type_for_code},
         chat::{self, chat_choice_error},
         gemini::{
             self, codec::gemini_failed_finish_message, codec::gemini_finish_reason_to_status,
@@ -629,6 +629,9 @@ impl Terminal {
     /// that is still running or unknown means that the reply has not ended,
     /// whatever the event says. A missing status leaves it to the event.
     ///
+    /// In a Messages value only `stop_reason` counts, not `stop_details`. A
+    /// reason that is not known here is a completed reply.
+    ///
     /// ```
     /// use koaiu_dialect::{Dialect, terminal::Terminal};
     /// use serde_json::json;
@@ -653,14 +656,7 @@ impl Terminal {
                     .or_else(|| value.get("stop_reason"))
                     .and_then(text)
                     .filter(|reason| !reason.is_empty())?;
-                let stop = match reason.as_str() {
-                    "refusal" => IrStopReason::ContentFilter,
-                    "max_tokens"
-                    | "model_context_window_exceeded"
-                    | "schema_enforcement_failed" => IrStopReason::MaxTokens,
-                    _ => IrStopReason::EndTurn,
-                };
-                Some(Self::stopped(stop, &reason))
+                Some(Self::stopped(anthropic::stop_reason(&reason), &reason))
             }
             Dialect::OpenAiResponses => {
                 if ResponsesTerminalKind::read(None, value)? == ResponsesTerminalKind::Completed {

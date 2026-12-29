@@ -155,6 +155,7 @@ pub(crate) fn decode_request(body: crate::translate::RequestInput<'_>) -> Result
                     namespace: None,
                     kind: IrToolCallKind::Function,
                     arguments: IrToolArguments::JsonValue(call.args.unwrap_or_else(|| json!({}))),
+                    is_unfinished: false,
                     execution_is_client: true,
                     thought_signature,
                     thought_signature_path,

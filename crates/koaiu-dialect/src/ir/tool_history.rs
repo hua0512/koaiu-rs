@@ -66,6 +66,8 @@ impl ToolHistory {
 
     /// Give each call an ID of its own and each result the ID of its call.
     /// Leave out results without a call, repeated results and nameless calls.
+    /// Nobody could answer an unfinished call, so it has no result either.
+    /// [`Self::settle`] then leaves it out.
     ///
     /// Clients keep histories in which an ID repeats, because some upstreams
     /// use the same ones in every reply. A result belongs to the latest call
@@ -128,13 +130,15 @@ impl ToolHistory {
     /// Bring the linked calls into a form that `target` accepts. The error is
     /// the path of a signature that would be lost or no longer fit.
     ///
-    /// Responses takes calls without a result, and arguments as any text.
+    /// Responses takes calls without a result, and arguments as any text. No
+    /// format gets an unfinished call, because it would look complete there.
     pub(crate) fn settle(
         &mut self,
         items: &mut Vec<IrInputItem>,
         target: Dialect,
         options: &RequestOptions,
     ) -> Result<(), String> {
+        self.leave_out_unfinished(items, options)?;
         if target == Dialect::OpenAiResponses {
             return Ok(());
         }
@@ -176,6 +180,39 @@ impl ToolHistory {
         Err(ConversionDiagnostic::rejected(from, to, path, code).into())
     }
 
+    fn leave_out_unfinished(
+        &mut self,
+        items: &mut Vec<IrInputItem>,
+        options: &RequestOptions,
+    ) -> Result<(), String> {
+        let mut unfinished = items.iter().filter_map(|item| match item {
+            IrInputItem::ToolCall(call) if call.is_unfinished => Some(call),
+            _ => None,
+        });
+        let count = unfinished.clone().count();
+        if count == 0 {
+            return Ok(());
+        }
+        unfinished.try_for_each(|call| may_leave_out(call, options))?;
+        self.unanswered_calls += count;
+        let mut kept = KeptItems::after(Vec::with_capacity(items.len() - count));
+        for item in items.drain(..) {
+            let role = match &item {
+                IrInputItem::ToolCall(call) if call.is_unfinished => {
+                    kept.leave_out_call();
+                    continue;
+                }
+                IrInputItem::Reasoning(_) => Role::Reasoning,
+                IrInputItem::ToolResult(_) => Role::Input,
+                IrInputItem::Message { role, .. } if *role != IrRole::Assistant => Role::Input,
+                _ => Role::Output,
+            };
+            kept.push(item, role);
+        }
+        *items = kept.finish();
+        Ok(())
+    }
+
     fn leave_out_unanswered(
         &mut self,
         items: &mut Vec<IrInputItem>,
@@ -195,9 +232,7 @@ impl ToolHistory {
                     continue;
                 }
             };
-            if unanswered.thought_signature.is_some() && !options.may_omit_signatures() {
-                return Err(signature_path(unanswered));
-            }
+            may_leave_out(unanswered, options)?;
             self.unanswered_calls += 1;
             is_kept.push(false);
         }
@@ -205,6 +240,74 @@ impl ToolHistory {
         items.retain(|_| is_kept.next().unwrap_or(true));
         Ok(())
     }
+}
+
+/// What an item of a conversation is to the reasoning before it.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Role {
+    Reasoning,
+    /// The model went on, so its reasoning led to this.
+    Output,
+    /// The turn of the model is over.
+    Input,
+}
+
+/// The items that stay when calls are left out. The reasoning that led to
+/// nothing else goes with them, because it would look like the reasoning of
+/// what comes next.
+pub(crate) struct KeptItems<T> {
+    items: Vec<T>,
+    /// How much reasoning is at the end.
+    reasoning: usize,
+    /// It led to a call that is left out.
+    is_spent: bool,
+}
+
+impl<T> KeptItems<T> {
+    /// Continue after these items, which all stay.
+    pub(crate) fn after(items: Vec<T>) -> Self {
+        Self {
+            items,
+            reasoning: 0,
+            is_spent: false,
+        }
+    }
+
+    pub(crate) fn leave_out_call(&mut self) {
+        self.is_spent = true;
+    }
+
+    pub(crate) fn push(&mut self, item: T, role: Role) {
+        if role != Role::Output {
+            self.drop_spent_reasoning();
+        }
+        self.is_spent = false;
+        self.reasoning = match role {
+            Role::Reasoning => self.reasoning + 1,
+            Role::Output | Role::Input => 0,
+        };
+        self.items.push(item);
+    }
+
+    pub(crate) fn finish(mut self) -> Vec<T> {
+        self.drop_spent_reasoning();
+        self.items
+    }
+
+    fn drop_spent_reasoning(&mut self) {
+        if self.is_spent {
+            self.items.truncate(self.items.len() - self.reasoning);
+            self.reasoning = 0;
+        }
+    }
+}
+
+/// The error is the path of a signature that would be lost.
+fn may_leave_out(call: &IrToolCall, options: &RequestOptions) -> Result<(), String> {
+    if call.thought_signature.is_some() && !options.may_omit_signatures() {
+        return Err(signature_path(call));
+    }
+    Ok(())
 }
 
 fn any(count: usize) -> Option<usize> {
@@ -281,7 +384,8 @@ struct LatestCall {
     kind: IrToolCallKind,
     /// The ID it goes by, if another call had its own one first.
     new_id: Option<String>,
-    is_nameless: bool,
+    /// It has no name or is unfinished, so nothing can be its result.
+    is_void: bool,
     is_answered: bool,
     /// Another call of this turn has the same ID.
     is_ambiguous: bool,
@@ -336,7 +440,7 @@ impl Links {
             turn: self.turn,
             kind: call.kind,
             new_id,
-            is_nameless,
+            is_void: is_nameless || call.is_unfinished,
             is_answered: false,
             is_ambiguous,
             has_older,
@@ -356,7 +460,7 @@ impl Links {
         if call.is_ambiguous {
             return Link::Ambiguous;
         }
-        if call.is_nameless {
+        if call.is_void {
             return Link::Unmatched;
         }
         result.kind = call.kind;

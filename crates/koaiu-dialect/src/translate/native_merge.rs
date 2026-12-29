@@ -11,6 +11,7 @@ use super::{ChatResponseNormalization, ResponseTranslator, normalize_chat_respon
 use crate::{
     Dialect, DialectError, Result,
     dialects::{
+        anthropic::{self, event_says_unfinished, says_unfinished},
         chat::calls::CallPlaces,
         gemini::{self, PartialFunctionCall, incomplete_partial_call_error},
         responses::{
@@ -291,6 +292,8 @@ struct MessagesBlock {
     fields: Fields,
     input: String,
     is_open: bool,
+    /// The provider itself said so.
+    is_unfinished: bool,
 }
 
 const MESSAGES_EVENT: DialectError = DialectError::UnexpectedShape("messages stream event");
@@ -324,6 +327,7 @@ impl MessagesMerge {
                     budget.charge_json(value)?;
                 }
                 let block = MessagesBlock {
+                    is_unfinished: event_says_unfinished(&data) || says_unfinished(&fields),
                     fields,
                     input: String::new(),
                     is_open: true,
@@ -338,7 +342,11 @@ impl MessagesMerge {
                 };
                 self.open_block(&data)?.merge(delta, budget)?;
             }
-            Some("content_block_stop") => self.open_block(&data)?.is_open = false,
+            Some("content_block_stop") => {
+                let block = self.open_block(&data)?;
+                block.is_open = false;
+                block.is_unfinished |= event_says_unfinished(&data);
+            }
             Some("message_delta") => {
                 if let Some(Value::Object(delta)) = data.remove("delta") {
                     for (key, value) in delta {
@@ -375,15 +383,7 @@ impl MessagesMerge {
 
     fn finish(mut self) -> Result<Value> {
         let stop = self.message.get("stop_reason").and_then(Value::as_str);
-        let stops_early = matches!(
-            stop,
-            Some(
-                "max_tokens"
-                    | "model_context_window_exceeded"
-                    | "schema_enforcement_failed"
-                    | "refusal"
-            )
-        );
+        let stops_early = stop.is_some_and(|stop| anthropic::stop_reason(stop).stops_early());
         let mut content = Vec::with_capacity(self.blocks.len());
         for block in self.blocks.into_values() {
             if block.is_open {
@@ -392,9 +392,15 @@ impl MessagesMerge {
                 ));
             }
             let mut fields = block.fields;
+            // The object of a call does not say that it is unfinished, so a
+            // client would run it.
+            let kind = fields.get("type").and_then(Value::as_str);
+            if block.is_unfinished && kind.is_some_and(anthropic::is_client_call) {
+                continue;
+            }
             if !block.input.is_empty() {
                 // An object cannot say that its input was cut off.
-                if stops_early && is_unfinished(&block.input) {
+                if (stops_early || block.is_unfinished) && is_unfinished(&block.input) {
                     continue;
                 }
                 fields.insert("input".to_owned(), completed_object(&block.input)?);

@@ -5,6 +5,7 @@ mod calls;
 mod citations;
 mod lifecycles;
 mod rounds;
+mod unfinished;
 mod wire;
 
 use bytes::Bytes;
@@ -96,6 +97,8 @@ fn cut_off_arguments(route: Route, sent: &str) -> Option<String> {
         MESSAGES if to == Form::Json => None,
         // A block starts with an empty input, and no delta changes it.
         MESSAGES if arrived.is_empty() => Some("{}".to_owned()),
+        // No text at all could also mean a call without arguments.
+        CHAT if arrived.is_empty() => (to == Form::Sse).then(|| "{".to_owned()),
         _ => Some(arrived.to_owned()),
     }
 }

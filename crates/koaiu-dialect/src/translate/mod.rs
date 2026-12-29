@@ -930,9 +930,7 @@ impl ResponseTranslator {
         let from = self.pair.upstream;
         let to = self.pair.client;
         let mut ir = match from {
-            Dialect::AnthropicMessages => {
-                dialects::anthropic::codec::decode_response(body, to, self)?
-            }
+            Dialect::AnthropicMessages => dialects::anthropic::codec::decode_response(body, self)?,
             Dialect::OpenAiResponses => {
                 if self.options.reconstruct_responses_terminal_output {
                     let _ = dialects::responses::terminal::normalize_responses_completion(

@@ -308,7 +308,12 @@ impl AnthropicStreamOut {
                 }) {
                     out.extend(self.finalize_read_arguments(slot, None)?);
                 }
-                out.extend(self.close_block(slot));
+                let mut end = self.close_block(slot);
+                // Without this the arguments can pass for complete ones.
+                if let Some(OutboundSseFrame::Event(stop)) = end.last_mut() {
+                    stop.data["incomplete"] = true.into();
+                }
+                out.extend(end);
                 // It is no reason for a client to run tools.
                 self.blocks.remove(&slot);
                 out

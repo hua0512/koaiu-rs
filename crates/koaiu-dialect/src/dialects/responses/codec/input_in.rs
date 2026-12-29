@@ -6,7 +6,7 @@ use crate::{
     Result,
     dialects::responses::{
         self, Item, KnownItem, MessageContent, ResponsesInputItemKind,
-        tool_search::normalized_tool_search_output,
+        tool_search::normalized_tool_search_output, types::says_incomplete,
     },
     ir::{
         IrCallSignature, IrContentPart, IrInputItem, IrMedia, IrMediaKind, IrMediaSource,
@@ -123,6 +123,7 @@ fn decode_function_call(
         namespace,
         kind: IrToolCallKind::Function,
         arguments: IrToolArguments::JsonString(arguments),
+        is_unfinished: says_incomplete(&extra),
         execution_is_client: true,
         thought_signature,
         thought_signature_path,
@@ -289,6 +290,7 @@ fn decode_unknown_input_item(value: Value, path: String) -> Result<Option<IrInpu
                 namespace: None,
                 kind: IrToolCallKind::Custom,
                 arguments: IrToolArguments::RawText(input),
+                is_unfinished: says_incomplete(&object),
                 execution_is_client: true,
                 thought_signature,
                 thought_signature_path,
@@ -309,6 +311,7 @@ fn decode_unknown_input_item(value: Value, path: String) -> Result<Option<IrInpu
                 namespace: None,
                 kind: IrToolCallKind::ToolSearch,
                 arguments: IrToolArguments::JsonValue(arguments),
+                is_unfinished: says_incomplete(&object),
                 execution_is_client,
                 thought_signature,
                 thought_signature_path,

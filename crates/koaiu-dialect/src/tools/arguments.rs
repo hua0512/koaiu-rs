@@ -26,6 +26,43 @@ pub(crate) fn is_unfinished(arguments: &str) -> bool {
     serde_json::from_str::<serde::de::IgnoredAny>(arguments).is_err()
 }
 
+/// Finds the bracket that completes arguments while they arrive in pieces. A
+/// tool can also take a plain value, which can be complete at any point. Then
+/// this is where the value starts.
+#[derive(Debug, Default)]
+pub(crate) struct LastBracket {
+    depth: usize,
+    is_string: bool,
+    is_escaped: bool,
+    is_found: bool,
+}
+
+impl LastBracket {
+    /// The length of what the next piece has before that bracket.
+    pub(crate) fn before(&mut self, piece: &str) -> usize {
+        if self.is_found {
+            return 0;
+        }
+        for (at, byte) in piece.bytes().enumerate() {
+            match byte {
+                _ if self.is_escaped => self.is_escaped = false,
+                b'\\' if self.is_string => self.is_escaped = true,
+                b'"' if self.depth > 0 => self.is_string = !self.is_string,
+                _ if self.is_string => {}
+                b'{' | b'[' => self.depth += 1,
+                b'}' | b']' if self.depth > 1 => self.depth -= 1,
+                b' ' | b'\t' | b'\n' | b'\r' => {}
+                _ if self.depth == 0 || matches!(byte, b'}' | b']') => {
+                    self.is_found = true;
+                    return at;
+                }
+                _ => {}
+            }
+        }
+        piece.len()
+    }
+}
+
 /// Free-form input as an object. An unfinished input keeps its object open,
 /// so it cannot pass for a complete call.
 pub(crate) fn wrap_input(input: &str, is_finished: bool) -> String {

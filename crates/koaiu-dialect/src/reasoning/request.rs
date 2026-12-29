@@ -345,7 +345,8 @@ impl<'a> RequestReplay<'a> {
 
     /// Remove the `id` and `status` of Responses input items, which only the
     /// account that issued them can resolve. Links by `call_id` and the
-    /// targets of an `item_reference` stay. Returns how many items changed.
+    /// targets of an `item_reference` stay, and so does the status of a call
+    /// that is `incomplete`. Returns how many items changed.
     pub fn drop_item_ids(&mut self) -> Result<usize> {
         if self.dialect != Dialect::OpenAiResponses {
             return Ok(0);

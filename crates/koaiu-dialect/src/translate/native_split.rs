@@ -7,8 +7,10 @@ use serde_json::{Map, Value, json};
 
 use super::{ReplyError, ReplyLimit};
 use crate::{
-    Dialect, DialectError, dialects::responses::items::is_call_finished,
-    sse::serialize_sse_payload_into, tools::arguments::argument_text,
+    Dialect, DialectError,
+    dialects::{anthropic::says_unfinished, responses::items::is_call_finished},
+    sse::serialize_sse_payload_into,
+    tools::arguments::argument_text,
 };
 
 type Fields = Map<String, Value>;
@@ -170,6 +172,7 @@ fn split_messages(mut message: Fields, out: &mut SseOutput) -> Result<(), ReplyE
     event(json!({"type": "message_start", "message": message}))?;
     for (index, block) in blocks.into_iter().enumerate() {
         let mut block = object(block)?;
+        let is_unfinished = says_unfinished(&block);
         let mut deltas = Vec::new();
         for (key, kind) in [
             ("text", "text_delta"),
@@ -194,7 +197,11 @@ fn split_messages(mut message: Fields, out: &mut SseOutput) -> Result<(), ReplyE
         for delta in deltas {
             event(json!({"type": "content_block_delta", "index": index, "delta": delta}))?;
         }
-        event(json!({"type": "content_block_stop", "index": index}))?;
+        let mut stop = json!({"type": "content_block_stop", "index": index});
+        if is_unfinished {
+            stop["incomplete"] = true.into();
+        }
+        event(stop)?;
     }
     event(end)?;
     event(json!({"type": "message_stop"}))

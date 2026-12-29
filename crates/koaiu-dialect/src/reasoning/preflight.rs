@@ -14,7 +14,7 @@ use super::{
     decode_anthropic_thinking_signature_ref, decode_gemini_signature,
     decode_responses_encrypted_carrier_ref, nested_responses_encrypted_field, request::ReplayTrust,
 };
-use crate::Result;
+use crate::{Result, dialects::responses::is_marked_call};
 
 fn is_gemini_function_call_part(object: &Map<String, Value>) -> bool {
     object.contains_key("functionCall") || object.contains_key("function_call")
@@ -522,7 +522,8 @@ pub(super) fn clean_responses(body: &mut Value, trust: &mut ReplayTrust<'_>) -> 
 }
 
 /// Remove the `id` and `status` that a provider issued for input items. The
-/// `call_id` links and the target of an `item_reference` stay.
+/// `call_id` links and the target of an `item_reference` stay, and so does the
+/// status of an unfinished call, which would look complete without it.
 pub(super) fn drop_item_ids(body: &mut Value) -> usize {
     let items = body.get_mut("input").and_then(Value::as_array_mut);
     let items = items.into_iter().flatten().filter_map(Value::as_object_mut);
@@ -530,7 +531,7 @@ pub(super) fn drop_item_ids(body: &mut Value) -> usize {
         .map(|item| {
             let is_reference = item.get("type").and_then(Value::as_str) == Some("item_reference");
             let had_id = !is_reference && item.remove("id").is_some();
-            let had_status = item.remove("status").is_some();
+            let had_status = !is_marked_call(item) && item.remove("status").is_some();
             usize::from(had_id || had_status)
         })
         .sum()

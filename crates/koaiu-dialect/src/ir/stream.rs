@@ -109,7 +109,8 @@ pub(crate) enum IrStreamEvent {
         final_arguments: Option<String>,
         close_item: bool,
     },
-    /// A truncated call must never be finalized with guessed arguments.
+    /// A truncated call must never be finalized with guessed arguments. Each
+    /// call that started gets this or `ToolCallDone` before `Finish`.
     ToolCallIncomplete {
         slot: usize,
     },

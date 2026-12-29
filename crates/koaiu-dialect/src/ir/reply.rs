@@ -417,10 +417,14 @@ impl IrOutputItem {
 impl IrResponse {
     /// Leave out the calls that only their status shows to be unfinished.
     /// Responses alone has this status, so elsewhere they would look complete.
-    /// Arguments that break off show it in any format.
+    /// Arguments that break off show it in any format. Empty ones do not,
+    /// because they can also mean a call without arguments.
     pub(crate) fn omit_misleading_calls(&mut self) {
         self.outputs.retain(|item| match item {
-            IrOutputItem::ToolCall(call) => item.is_whole_call() || is_unfinished(&call.arguments),
+            IrOutputItem::ToolCall(call) => {
+                let arguments = call.arguments.trim();
+                item.is_whole_call() || !arguments.is_empty() && is_unfinished(arguments)
+            }
             _ => true,
         });
     }

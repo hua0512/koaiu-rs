@@ -844,13 +844,22 @@ fn grow(parts: &mut Vec<Part>, next: Part) {
     }
 }
 
+/// Like [`read_stream`], for a provider that says of single calls that it did
+/// not finish them. They stay open even if the reply ends normally.
+pub fn read_marked_stream(dialect: Dialect, wire: &[u8]) -> Reply {
+    match dialect {
+        RESPONSES => read_responses_stream(&payloads(wire), true),
+        _ => read_stream(dialect, wire),
+    }
+}
+
 /// Read a client stream and check its protocol. A stream without a terminal
 /// is read as failed.
 pub fn read_stream(dialect: Dialect, wire: &[u8]) -> Reply {
     let events = payloads(wire);
     match dialect {
         CHAT => read_chat_stream(&events),
-        RESPONSES => read_responses_stream(&events),
+        RESPONSES => read_responses_stream(&events, false),
         MESSAGES => read_messages_stream(&events),
         _ => {
             let mut whole = json!({"candidates":[{"content":{"parts":[]}}]});
@@ -972,21 +981,23 @@ impl StreamedItem {
     }
 }
 
-/// The last event repeats the items in the order of their indices.
-fn assert_output(items: &[StreamedItem], response: &Value) {
+/// The last event repeats the items in the order of their indices. A reply
+/// that `can_leave_open` a call can be complete without it.
+fn assert_output(items: &[StreamedItem], response: &Value, can_leave_open: bool) {
     let output = response["output"].as_array().unwrap();
     assert_eq!(items.len(), output.len(), "{response}");
     for (item, last) in items.iter().zip(output) {
         if item.is_done {
             assert_eq!(item.value, *last);
         } else {
-            assert_ne!(response["status"], "completed", "an open item: {last}");
+            let is_whole = response["status"] == "completed";
+            assert!(can_leave_open || !is_whole, "an open item: {last}");
             item.assert_last(last, false);
         }
     }
 }
 
-fn read_responses_stream(events: &[Value]) -> Reply {
+fn read_responses_stream(events: &[Value], can_leave_open: bool) -> Reply {
     let mut items: Vec<StreamedItem> = Vec::new();
     for (at, event) in events.iter().enumerate() {
         let kind = event["type"].as_str().unwrap();
@@ -1062,7 +1073,7 @@ fn read_responses_stream(events: &[Value]) -> Reply {
                 assert_eq!(at + 1, events.len(), "output after the terminal");
                 let response = &event["response"];
                 if response.get("output").is_some() {
-                    assert_output(&items, response);
+                    assert_output(&items, response, can_leave_open);
                 }
                 return failed();
             }
@@ -1071,7 +1082,7 @@ fn read_responses_stream(events: &[Value]) -> Reply {
                 assert_eq!(at + 1, events.len(), "output after the terminal");
                 let response = &event["response"];
                 assert_eq!(kind, format!("response.{}", str_of(&response["status"])));
-                assert_output(&items, response);
+                assert_output(&items, response, can_leave_open);
                 return read_whole(RESPONSES, response);
             }
             _ => {}

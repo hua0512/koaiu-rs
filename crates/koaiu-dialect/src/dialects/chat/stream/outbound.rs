@@ -13,6 +13,7 @@ use crate::{
         stream::{IrStreamEvent, OutboundSseFrame},
     },
     sse::{SseEvent, serialize_sse_payload_into},
+    tools::arguments::LastBracket,
     translate::{GeminiSignatureRecorder, MAX_SSE_EVENT_BYTES},
 };
 
@@ -33,7 +34,7 @@ pub(crate) struct ChatStreamOut {
     /// `content` of the message, by the slot that each piece came from.
     content: JoinedText<usize>,
     next_tool_index: u64,
-    tools: HashMap<usize, (u64, String)>,
+    tools: HashMap<usize, OpenTool>,
     delivered_opaque: HashMap<usize, Value>,
     delivered_opaque_bytes: usize,
     delivered_opaque_materials: usize,
@@ -96,6 +97,37 @@ struct ChatToolCallArgsEntry<'a> {
 #[derive(serde::Serialize)]
 struct ChatToolFunctionArgs<'a> {
     arguments: &'a str,
+}
+
+/// A call that is not known to be unfinished. Chat cannot say that about a
+/// single call, so the client gets the bracket that completes the arguments
+/// only with the end of the call.
+#[derive(Debug, Default)]
+struct OpenTool {
+    index: u64,
+    arguments: String,
+    /// The bytes that the client already has.
+    sent: usize,
+    last_bracket: LastBracket,
+}
+
+impl OpenTool {
+    fn new(index: u64) -> Self {
+        Self {
+            index,
+            ..Self::default()
+        }
+    }
+
+    /// What the client does not have yet of a finished call.
+    fn take_rest(&mut self) -> String {
+        if self.arguments.trim().is_empty() {
+            self.arguments.push_str("{}");
+        }
+        let rest = self.arguments[self.sent..].to_owned();
+        self.sent = self.arguments.len();
+        rest
+    }
 }
 
 impl ChatStreamOut {
@@ -192,23 +224,28 @@ impl ChatStreamOut {
                 if delta.is_empty() {
                     return Ok(());
                 }
-                let tool_index = {
-                    let Some((tool_index, emitted)) = self.tools.get_mut(&slot) else {
-                        return Ok(());
-                    };
-                    if emitted.len().saturating_add(delta.len()) > MAX_SSE_EVENT_BYTES {
-                        return Err(DialectError::UnexpectedShape(
-                            "tool arguments exceeded stream byte limit",
-                        ));
-                    }
-                    emitted.push_str(&delta);
-                    *tool_index
+                let Some(tool) = self.tools.get_mut(&slot) else {
+                    return Ok(());
                 };
+                if tool.arguments.len().saturating_add(delta.len()) > MAX_SSE_EVENT_BYTES {
+                    return Err(DialectError::UnexpectedShape(
+                        "tool arguments exceeded stream byte limit",
+                    ));
+                }
+                tool.arguments.push_str(&delta);
+                let sent = tool.last_bracket.before(&delta);
+                if sent == 0 {
+                    return Ok(());
+                }
+                tool.sent += sent;
+                let index = tool.index;
                 self.write_delta_chunk(
                     ChatToolArgsDelta {
                         tool_calls: [ChatToolCallArgsEntry {
-                            index: tool_index,
-                            function: ChatToolFunctionArgs { arguments: &delta },
+                            index,
+                            function: ChatToolFunctionArgs {
+                                arguments: &delta[..sent],
+                            },
                         }],
                     },
                     None,
@@ -346,7 +383,7 @@ impl ChatStreamOut {
                 }
                 let tool_index = self.next_tool_index;
                 self.next_tool_index = self.next_tool_index.saturating_add(1);
-                self.tools.insert(slot, (tool_index, String::new()));
+                self.tools.insert(slot, OpenTool::new(tool_index));
                 let mut out = self.ensure_role();
                 out.push(self.chunk(
                     json!({
@@ -362,47 +399,38 @@ impl ChatStreamOut {
                 Ok(out)
             }
             IrStreamEvent::ToolCallIncomplete { slot } => {
-                self.tools.remove(&slot);
-                Ok(Vec::new())
+                let tool = self.tools.remove(&slot);
+                // A client can take no arguments for an empty object.
+                let tool = tool.filter(|tool| tool.arguments[..tool.sent].trim().is_empty());
+                let open = tool.map(|tool| self.arguments_chunk(tool.index, "{"));
+                Ok(open.into_iter().collect())
             }
             IrStreamEvent::ToolCallDone {
                 slot,
                 final_arguments,
                 ..
             } => {
-                let Some(arguments) = final_arguments else {
+                let Some(tool) = self.tools.get_mut(&slot) else {
                     return Ok(Vec::new());
                 };
-                let Some((tool_index, emitted)) = self.tools.get_mut(&slot) else {
-                    return Ok(Vec::new());
-                };
-                if arguments.len() > MAX_SSE_EVENT_BYTES {
-                    return Err(DialectError::UnexpectedShape(
-                        "tool arguments exceeded stream byte limit",
-                    ));
+                if let Some(arguments) = final_arguments {
+                    if arguments.len() > MAX_SSE_EVENT_BYTES {
+                        return Err(DialectError::UnexpectedShape(
+                            "tool arguments exceeded stream byte limit",
+                        ));
+                    }
+                    if !arguments.starts_with(&tool.arguments) {
+                        return Err(DialectError::UnexpectedShape(
+                            "completed tool arguments contradict emitted arguments",
+                        ));
+                    }
+                    tool.arguments = arguments;
                 }
-                let tool_index = *tool_index;
-                if arguments.trim().is_empty() && emitted.is_empty() {
-                    emitted.push_str("{}");
-                    return Ok(vec![self.chunk(
-                        json!({"tool_calls":[{"index":tool_index,"function":{"arguments":"{}"}}]}),
-                        None,
-                    )]);
-                }
-                let Some(suffix) = arguments.strip_prefix(emitted.as_str()) else {
-                    return Err(DialectError::UnexpectedShape(
-                        "completed tool arguments contradict emitted arguments",
-                    ));
-                };
-                if suffix.is_empty() {
-                    return Ok(Vec::new());
-                }
-                let suffix = suffix.to_owned();
-                emitted.push_str(&suffix);
-                Ok(vec![self.chunk(
-                    json!({"tool_calls":[{"index":tool_index,"function":{"arguments":suffix}}]}),
-                    None,
-                )])
+                let (index, rest) = (tool.index, tool.take_rest());
+                Ok((!rest.is_empty())
+                    .then(|| self.arguments_chunk(index, &rest))
+                    .into_iter()
+                    .collect())
             }
             // A Chat reply has no place for a search. Text in `content` that
             // the model did not write could break its format.
@@ -496,28 +524,11 @@ impl ChatStreamOut {
     }
 
     fn on_finish(&mut self, reason: IrStopReason) -> Vec<OutboundSseFrame> {
-        let mut out = Vec::new();
-        let mut empty_tools: Vec<(u64, usize)> = self
-            .tools
-            .iter()
-            .filter(|(_, (_, emitted))| emitted.is_empty())
-            .map(|(slot, (tool_index, _))| (*tool_index, *slot))
-            .collect();
-        empty_tools.sort_unstable();
-        for (tool_index, slot) in empty_tools {
-            if let Some((_, emitted)) = self.tools.get_mut(&slot) {
-                emitted.push_str("{}");
-            }
-            out.push(self.chunk(
-                json!({"tool_calls":[{"index":tool_index,"function":{"arguments":"{}"}}]}),
-                None,
-            ));
-        }
-        out.extend(self.ensure_role());
+        let mut out = self.ensure_role();
         let finish_reason = match reason {
             IrStopReason::ContentFilter => "content_filter",
             IrStopReason::MaxTokens => "length",
-            IrStopReason::ToolUse => "tool_calls",
+            // An unfinished call is no reason to run tools.
             _ if !self.tools.is_empty() => "tool_calls",
             _ => "stop",
         };
@@ -553,6 +564,11 @@ impl ChatStreamOut {
         }
         self.role_sent = true;
         vec![self.chunk(json!({ "role": "assistant" }), None)]
+    }
+
+    fn arguments_chunk(&self, index: u64, arguments: &str) -> OutboundSseFrame {
+        let call = json!({"index": index, "function": {"arguments": arguments}});
+        self.chunk(json!({"tool_calls": [call]}), None)
     }
 
     fn chunk(&self, delta: Value, finish_reason: Option<&str>) -> OutboundSseFrame {

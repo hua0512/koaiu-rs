@@ -20,7 +20,7 @@ pub use reasoning_update::{
 };
 pub use tool_search::effective_responses_tools;
 pub(crate) use types::{
-    Input, Item, KnownItem, MessageContent, Reasoning, Request, Response, Usage,
+    Input, Item, KnownItem, MessageContent, Reasoning, Request, Response, Usage, is_marked_call,
     lower_bootstrap_item, normalize_metadata, visible_reasoning_parts,
 };
 pub use types::{

@@ -305,6 +305,21 @@ fn responses_keep_summaries_links_and_readable_items() {
         item.as_object_mut().unwrap().remove("status");
     }
     assert_eq!(out["input"], expected);
+
+    // Without its status, an unfinished call would look complete.
+    let call = |kind: &str| json!({"type":kind,"call_id":"c1","name":"f","status":"incomplete"});
+    let input = json!([
+        call("function_call"),
+        call("custom_tool_call"),
+        call("message")
+    ]);
+    let mut replay = RequestReplay::read(json!({"input":input}), RESPONSES).unwrap();
+    assert_eq!(replay.drop_item_ids().unwrap(), 1);
+    let RequestInput::Parsed(out) = replay.into() else {
+        panic!("the body changed");
+    };
+    let status = [0, 1, 2].map(|index| out["input"][index].get("status").is_some());
+    assert_eq!(status, [true, true, false]);
 }
 
 #[test]

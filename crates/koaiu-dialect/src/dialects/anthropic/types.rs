@@ -3,7 +3,7 @@
 //! Unknown block shapes and additional envelope fields are preserved when
 //! deserializing and serializing these types.
 
-use crate::ir::IrUsage;
+use crate::ir::{IrStopReason, IrUsage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -130,10 +130,20 @@ pub(crate) enum KnownBlock {
 }
 
 // Untagged decoding can fall back to Unknown for a malformed known block.
-// Validate calls before either a history or a reply can omit them.
+// Validate calls before either a history or a reply can omit them. A call of
+// the type for unfinished ones becomes one with that mark.
 pub(super) fn check_tool_blocks(blocks: &mut [ContentBlock]) -> crate::Result<()> {
     let mut ids = std::collections::HashSet::new();
     for block in blocks {
+        if let ContentBlock::Unknown(raw) = block
+            && is_unfinished_call(raw)
+        {
+            let mut call = std::mem::take(raw);
+            call["type"] = "tool_use".into();
+            call["incomplete"] = true.into();
+            let call = serde_json::from_value(call);
+            *block = call.map_err(|_| crate::DialectError::UnexpectedShape("anthropic tool"))?;
+        }
         match block {
             ContentBlock::Known(KnownBlock::ToolUse {
                 id, name, input, ..
@@ -160,6 +170,62 @@ pub(super) fn check_tool_blocks(blocks: &mut [ContentBlock]) -> crate::Result<()
         }
     }
     Ok(())
+}
+
+/// The type that a provider can give a call which it did not finish.
+const INCOMPLETE_TOOL_USE: &str = "incomplete_tool_use";
+
+/// Whether a block of that type shows which call it is. Without this it stays
+/// an unknown block.
+pub(super) fn is_unfinished_call(block: &Value) -> bool {
+    let has_text = |key: &str| {
+        let text = block[key].as_str();
+        text.is_some_and(|text| !text.trim().is_empty())
+    };
+    let input = &block["input"];
+    block["type"] == INCOMPLETE_TOOL_USE
+        && has_text("id")
+        && has_text("name")
+        && (input.is_null() || input.is_object())
+}
+
+/// Whether the client runs the tool of a block with this type, and not the
+/// provider.
+pub(crate) fn is_client_call(kind: &str) -> bool {
+    matches!(kind, "tool_use" | INCOMPLETE_TOOL_USE)
+}
+
+/// Whether a block says of itself that it is unfinished. This counts for any
+/// input, also if it is complete JSON, and for any stop reason.
+pub(crate) fn says_unfinished(block: &Map<String, Value>) -> bool {
+    block.get("incomplete") == Some(&Value::Bool(true))
+        || block.get("type").and_then(Value::as_str) == Some(INCOMPLETE_TOOL_USE)
+}
+
+/// Whether the event that opens or closes a block says this about it, with a
+/// field of its own or in the block that it contains.
+pub(crate) fn event_says_unfinished(event: &Map<String, Value>) -> bool {
+    let block = event.get("content_block").and_then(Value::as_object);
+    event.get("incomplete") == Some(&Value::Bool(true)) || block.is_some_and(says_unfinished)
+}
+
+/// How a Messages reply ended. `stop_details` can explain the reason but do
+/// not change it. A reason that is not known here ends the turn, because it
+/// does not say that something is missing.
+pub(crate) fn stop_reason(reason: &str) -> IrStopReason {
+    match reason {
+        "refusal" => IrStopReason::ContentFilter,
+        // The last two are no token limits. No other format has a name for
+        // them, but the reply is also shorter than the model intended.
+        "max_tokens"
+        | "model_context_window_exceeded"
+        | "schema_enforcement_failed"
+        | "server_timeout" => IrStopReason::MaxTokens,
+        "tool_use" => IrStopReason::ToolUse,
+        "pause_turn" => IrStopReason::PauseTurn,
+        "compaction" => IrStopReason::Compaction,
+        _ => IrStopReason::EndTurn,
+    }
 }
 
 fn serialize_thinking_signature<S>(

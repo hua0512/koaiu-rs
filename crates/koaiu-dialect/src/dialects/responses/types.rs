@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 
-use crate::dialects::null_as_default;
+use crate::{dialects::null_as_default, tools::arguments::INCOMPLETE};
 
 /// A Responses request body.
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
@@ -493,8 +493,10 @@ pub fn observe_cache_write_tiers(writes: &mut koaiu_protocol::CacheWriteTiers, d
 pub struct ToolOutputContinuationValidation {
     /// At least one output requires a matching call.
     pub has_tool_output: bool,
-    /// Every supplied non-empty call ID is present on a call in the input.
-    /// This does not imply that every output supplied an ID.
+    /// Every supplied non-empty call ID is present on a call in the input. A
+    /// call with the status `incomplete` never ran, so an output for it does
+    /// not count as matched, not even if an older call had the same ID. This
+    /// does not imply that every output supplied an ID.
     pub has_tool_call_context_for_all_call_ids: bool,
     /// At least one output omits its call ID or gives an empty one.
     pub has_tool_output_missing_call_id: bool,
@@ -548,6 +550,9 @@ pub fn analyze_tool_output_continuation(value: &Value) -> ToolOutputContinuation
 
     let mut call_ids = HashSet::new();
     let mut context_call_ids = HashSet::new();
+    // IDs whose latest call so far is unfinished.
+    let mut unfinished_call_ids = HashSet::new();
+    let mut answers_unfinished_call = false;
 
     for item in items {
         let Some(item) = item.as_object() else {
@@ -560,7 +565,12 @@ pub fn analyze_tool_output_continuation(value: &Value) -> ToolOutputContinuation
             .unwrap_or_default();
         if is_tool_call_context_item_type(item_type) {
             if let Some(call_id) = non_empty_string(item.get("call_id")) {
-                context_call_ids.insert(call_id);
+                if says_incomplete(item) {
+                    unfinished_call_ids.insert(call_id);
+                } else {
+                    unfinished_call_ids.remove(call_id);
+                    context_call_ids.insert(call_id);
+                }
             }
             continue;
         }
@@ -573,13 +583,34 @@ pub fn analyze_tool_output_continuation(value: &Value) -> ToolOutputContinuation
                 result.has_tool_output_missing_call_id = true;
                 continue;
             };
+            answers_unfinished_call |= unfinished_call_ids.contains(call_id);
             call_ids.insert(call_id);
         }
     }
 
     result.has_tool_call_context_for_all_call_ids =
-        !call_ids.is_empty() && call_ids.is_subset(&context_call_ids);
+        !call_ids.is_empty() && !answers_unfinished_call && call_ids.is_subset(&context_call_ids);
     result
+}
+
+/// Whether an item says of itself that it is unfinished. Without a status, or
+/// with another one, only the reply that it came with can tell.
+pub(super) fn says_incomplete(item: &Map<String, Value>) -> bool {
+    item.get("status").and_then(Value::as_str) == Some(INCOMPLETE)
+}
+
+/// The ID of a call that the client has to answer.
+pub(super) fn client_call_id(item: &Value) -> Option<&str> {
+    let kind = item.get("type").and_then(Value::as_str)?.trim();
+    let id = || non_empty_string(item.get("call_id"));
+    is_tool_call_context_item_type(kind).then(id).flatten()
+}
+
+/// Whether the client would have to answer this call, but the provider says
+/// that it never finished it.
+pub(crate) fn is_marked_call(item: &Map<String, Value>) -> bool {
+    let kind = item.get("type").and_then(Value::as_str).map(str::trim);
+    kind.is_some_and(is_tool_call_context_item_type) && says_incomplete(item)
 }
 
 pub(super) fn is_tool_call_context_item_type(item_type: &str) -> bool {

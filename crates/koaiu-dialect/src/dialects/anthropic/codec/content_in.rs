@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::{
     DialectError, Result,
-    dialects::anthropic::{self, ContentBlock, KnownBlock},
+    dialects::anthropic::{self, ContentBlock, KnownBlock, says_unfinished},
     ir::{
         IrContentPart, IrInputItem, IrMedia, IrMediaKind, IrMediaSource, IrNativeHistoryKind,
         IrReasoningItem, IrRole, IrToolArguments, IrToolCall, IrToolCallKind, IrToolResult,
@@ -143,6 +143,7 @@ fn decode_assistant_blocks(
                     namespace: None,
                     kind: IrToolCallKind::Function,
                     arguments: IrToolArguments::JsonValue(input),
+                    is_unfinished: says_unfinished(&extra),
                     execution_is_client: true,
                     thought_signature,
                     thought_signature_path,
@@ -331,6 +332,7 @@ fn decode_fallback_block(
                 namespace: None,
                 kind: IrToolCallKind::Function,
                 arguments: IrToolArguments::JsonValue(input),
+                is_unfinished: says_unfinished(&extra),
                 execution_is_client: true,
                 thought_signature,
                 thought_signature_path,

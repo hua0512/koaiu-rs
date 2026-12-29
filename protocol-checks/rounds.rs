@@ -3,8 +3,8 @@
 use std::{collections::HashMap, ops::ControlFlow};
 
 use koaiu_dialect::{
-    CollectLimits, RequestOptions, ResponseTranslator, diagnostics::ConversionCode,
-    reasoning::strip_chat_signed_id,
+    CollectLimits, RequestOptions, ResponseOptions, ResponseTranslator,
+    diagnostics::ConversionCode, reasoning::strip_chat_signed_id,
 };
 
 use super::*;
@@ -737,5 +737,81 @@ fn named_objects(value: &Value, seen: &mut Vec<(String, String)>) {
     let fields = value.as_object().into_iter().flat_map(|map| map.values());
     for value in nested.chain(fields) {
         named_objects(value, seen);
+    }
+}
+
+/// Every client sends its replies back as they are. Each round has a thought
+/// and two calls, and nothing of one round moves to the next.
+#[test]
+fn reasoning_stays_with_the_calls_of_its_round() {
+    let plan = |round: u64| format!("Plan {round}.");
+    let days_of = |round: u64| [2 * round, 2 * round + 1];
+    let spoken = |round: u64| {
+        let call = |days: u64| {
+            call(
+                &format!("c{days}"),
+                "forecast",
+                &format!(r#"{{"days":{days}}}"#),
+            )
+        };
+        let [first, second] = days_of(round).map(call);
+        reply([thought(&plan(round)), first, second], Stop::Tools)
+    };
+    // The turn of the client with its own copy of the reply.
+    let turn = |client: Dialect, body: &Value, round: u64| -> Vec<Value> {
+        let calls = days_of(round).map(|days| (format!("c{days}"), days));
+        let mut turn = exchange(client, &calls);
+        match client {
+            CHAT => turn[0] = body["choices"][0]["message"].clone(),
+            MESSAGES => turn[0]["content"] = body["content"].clone(),
+            GEMINI => turn[0] = body["candidates"][0]["content"].clone(),
+            _ => {
+                let output = body["output"].as_array().unwrap();
+                turn.splice(..calls.len(), output.iter().cloned());
+            }
+        }
+        turn
+    };
+    for pair in pairs().filter(|pair| pair.client != pair.upstream) {
+        let DialectPair { client, upstream } = pair;
+        let options = RequestOptions::default().with_model("m");
+        for is_stream in [false, true] {
+            let mut history = Vec::new();
+            for round in 0..3 {
+                let body = request(client, &history);
+                let prepare = || {
+                    let sent = pair.request_with_options(&body, &options).unwrap();
+                    let (sent, reply) = sent.into_parts();
+                    let options = ResponseOptions::default().with_created_at(1);
+                    (sent, reply.with_options(options))
+                };
+                let (sent, reply) = prepare();
+                let count = usize::try_from(2 * round).unwrap();
+                assert_linked(upstream, &sent, count);
+                let sent = std::str::from_utf8(&sent).unwrap();
+                // Gemini does not get thoughts without a signature back.
+                let mut order = Vec::new();
+                for round in 0..round {
+                    order.extend((upstream != GEMINI).then(|| plan(round)));
+                    order.extend(days_of(round).map(|days| format!("\"c{days}\"")));
+                    order.extend(days_of(round).map(result_of));
+                }
+                let places: Vec<_> = order.iter().map(|text| sent.find(text).unwrap()).collect();
+                assert!(places.is_sorted(), "{pair:?} {is_stream} {sent}");
+                for text in order.iter().filter(|text| !text.starts_with('"')) {
+                    assert_eq!(sent.matches(text).count(), 1, "{pair:?} {is_stream} {sent}");
+                }
+                let spoken = spoken(round);
+                let body = if is_stream {
+                    let events = events(upstream, &spoken, Shape::Deltas(4));
+                    let wire = sse(&events, Spelling::Plain);
+                    bridges::collect_each_width(|| prepare().1, &wire).unwrap()
+                } else {
+                    let body = reply.json(whole(upstream, &spoken).to_string().into());
+                    serde_json::from_slice(&body.unwrap()).unwrap()
+                };
+                history.extend(turn(client, &body, round));
+            }
+        }
     }
 }

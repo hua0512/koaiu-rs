@@ -61,6 +61,8 @@ Both work for same-format pairs too, where they keep fields that this crate does
 
 Each response consumes one handler. Start a new attempt from the original bytes, not from a parsed copy. Copying a parsed body usually costs more than decoding it again, and nothing has to stay in memory while you wait for the first upstream. The caller must associate the correct transport with each handler.
 
+A handler reads one connection. If you connect again and the provider sends the reply another time, use a new handler. It knows nothing of the first connection, so it needs the reply from the start. Fields such as `replayed` are not read, and nothing is removed because it looks the same. Only you know what your client already has. A Messages reply that starts again in the same handler cannot be converted or collected, and events after its end are ignored.
+
 ### Checking the history
 
 Signatures and encrypted reasoning only work with the account that issued them, and a client can send back anything. Verify their origin before you pass them on.
@@ -92,6 +94,7 @@ A user can go on before a tool has answered, and a client can lose or repeat a r
 | A call has no result | Nothing. With `mark_unanswered_calls`, Messages gets the call and an error result | `Omission::UnansweredCalls` or `Repair::MarkedCalls` |
 | The arguments of a call are no JSON object | An object with their text as `invalid_arguments`. Chat Completions gets this only if they are not JSON | `Repair::WrappedArguments` |
 | A call has no name | Neither the call nor its result | `Omission::MalformedCalls` and `UnmatchedResults` |
+| A call is marked as unfinished | Neither the call nor its result, nor reasoning that led only to it | `Omission::UnansweredCalls` and `UnmatchedResults` |
 | A result has no call before it | Nothing | `Omission::UnmatchedResults` |
 | A result repeats the last one of its call in every detail | The result once | `Omission::RepeatedResults` |
 | A call has two results that differ | Refused | `ConversionCode::UnresolvedHistory` |
@@ -153,6 +156,8 @@ let options = RequestOptions::default()
 
 `terminal::Terminal::read(upstream, &value)` reads one native event or whole reply that you already parsed. It returns the end as completed, incomplete with its reason, or failed, and `None` if the reply has not ended. Neither type says whether to retry.
 
+For Messages, only `stop_reason` decides, here and in conversions. The token limits, `schema_enforcement_failed` and `server_timeout` are incomplete, and `refusal` is filtered. A reason that is not known counts as completed. The provider's `stop_details` stay in the native value, because other formats have no place for them. Other formats have no names for the two causes that are not token limits either, so Chat clients get `length` and Responses clients `max_output_tokens`.
+
 ### Counting tokens
 
 `usage::Usage` reads the counts of a native reply. It takes values that you already parsed, keeps only numbers and needs no conversion.
@@ -197,7 +202,7 @@ A client can send `previous_response_id` and only the new input. If the upstream
 | Check the tool results | `analyze_tool_output_continuation(&next).validate_inline()` |
 | Check encrypted items if another account can get them | `RequestReplay`, as [above](#checking-the-history) |
 
-Items are copied as they are, in their order. Instructions, tools and all other controls are those of the next request. Settings inside the input, such as `additional_tools` and `configuration_update`, are items and stay in the history, so a client that sends its `additional_tools` again has them twice. Failed and unfinished replies are refused. If the event type and the status contradict each other, a failure in either one counts, and a status that is still running or unknown means that the reply is unfinished. A reply that was cut short loses the calls that it did not finish, and every `function_call` whose arguments are not a text with complete JSON.
+Items are copied as they are, in their order. Instructions, tools and all other controls are those of the next request. Settings inside the input, such as `additional_tools` and `configuration_update`, are items and stay in the history, so a client that sends its `additional_tools` again has them twice. Failed and unfinished replies are refused. If the event type and the status contradict each other, a failure in either one counts, and a status that is still running or unknown means that the reply is unfinished. A reply that was cut short loses the calls that it did not finish, and every `function_call` whose arguments are not a text with complete JSON. A completed reply loses only the calls that have the status `incomplete` themselves. Either way, reasoning that led to nothing else goes with them. An unfinished call stays if another one has the same ID, because a result for it could otherwise pass for one of that call. It then gets the status `incomplete` if it does not have it, and nothing else in it changes. Until a new call has this ID, no result for it is accepted, not even one that was meant for the other call, because nothing tells them apart. The provider can still refuse a request with such an item. A history that you stored comes back as it was, so store whole items in their order. `type`, `call_id` and `status` decide which call can have a result. If you drop the `status` of an `incomplete` call, it looks like a complete one, and nothing can detect that. For Messages blocks, the same holds for `type` and `incomplete`. The check of the tool results refuses a result for an `incomplete` call, and a conversion leaves out both, also if the client sent them itself.
 
 `apply` uses the history up and moves its items. Clone it if several requests can continue the same response. Who may continue a response, and for how long, is up to you.
 
@@ -253,7 +258,9 @@ Cross-format conversion rejects malformed data, including invalid UTF-8 or JSON 
 
 Treat tool deltas as provisional. Validate call identity, authorization, schema and arguments before execution and require a successful terminal. Never execute a partial call. A Messages token cutoff can leave incomplete arguments, including an empty fragment when a wrapper could not be decoded. Messages translation tracks up to 1,024 distinct tool IDs per stream and counts retained ID bytes against its 8 MiB block storage budget.
 
-A converted Responses stream sends `response.output_item.done` only for a complete call. An unfinished one is only in the output of the last event, with the status `incomplete`. Other formats cannot mark a single call. If its arguments look complete, their whole replies leave it out and their streams stop adding to it, but a client may already have the arguments. Converting or collecting a Responses or Chat stream fails if its events disagree about the identity or the text of a call, before the client gets that event.
+A converted Responses stream sends `response.output_item.done` only for a complete call. An unfinished one is only in the output of the last event, with the status `incomplete`. The reply around it can still be `completed`, so read the status of each call. Other formats cannot mark a single call. Their whole replies leave it out if its arguments are empty or look complete. A Chat stream holds back the last bracket until the call has ended, so an unfinished one never looks complete. If the arguments are a plain value and no object or list, it holds back all of it. A Messages stream closes the block with `incomplete: true`, which this library reads. A client that does not know this field sees a normal block. It cannot tell the call from one that it should run, because all of the arguments may be there and `stop_reason` can be `tool_use` for another call. Converting or collecting a Responses or Chat stream fails if its events disagree about the identity or the text of a call, before the client gets that event.
+
+A Messages provider can say itself that it did not finish a call, with `incomplete: true` or the type `incomplete_tool_use`. The block can have this, or the event that opens or closes it. Then the call is unfinished whatever its arguments and the stop reason are, and the other calls of the reply stay complete. This also holds in a history that the client sends back. `collect` leaves it out of a Messages reply as well. Native bytes do not change, so there the client has to read the mark.
 
 A free-form tool becomes a function with the member `input` for upstreams without such tools. The reply returns exactly this text, or all of the arguments if they are plain text. A broken object with this member, or one that has it twice, is an error.
 
