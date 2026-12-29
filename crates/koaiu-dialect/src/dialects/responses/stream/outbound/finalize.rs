@@ -3,17 +3,15 @@
 use serde_json::{Value, json};
 
 use crate::{
+    Result,
     dialects::responses::codec::encode_responses_usage,
-    ir::{
-        IrReasoningReplay, IrStopReason, RestoredResponsesTool, extract_custom_tool_call_input,
-        restored_tool_output_item, stream::OutboundSseFrame,
-    },
+    ir::{IrReasoningReplay, IrStopReason, restored_tool_output_item, stream::OutboundSseFrame},
 };
 
 use super::{OpenResponsesSlot, ResponsesStreamOut};
 
 impl ResponsesStreamOut {
-    pub(super) fn close_slot(&mut self, slot: usize) -> Vec<OutboundSseFrame> {
+    pub(super) fn close_slot(&mut self, slot: usize) -> Result<Vec<OutboundSseFrame>> {
         self.close_slot_with_status(slot, false)
     }
 
@@ -21,9 +19,9 @@ impl ResponsesStreamOut {
         &mut self,
         slot: usize,
         failed: bool,
-    ) -> Vec<OutboundSseFrame> {
+    ) -> Result<Vec<OutboundSseFrame>> {
         let Some(open) = self.open_slots.remove(&slot) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let item_status = if failed { "incomplete" } else { "completed" };
         let mut out = Vec::new();
@@ -186,67 +184,11 @@ impl ResponsesStreamOut {
                 item_id,
                 call_id,
                 name,
-                restored,
                 thought_signature,
                 arguments,
-                deltas_emitted,
+                sent,
+                ..
             } => {
-                if !failed {
-                    match &restored {
-                        RestoredResponsesTool::Custom { name: custom_name } => {
-                            let input = extract_custom_tool_call_input(&arguments);
-                            if !input.is_empty() {
-                                out.push(self.event(
-                                    "response.custom_tool_call_input.delta",
-                                    json!({
-                                        "type": "response.custom_tool_call_input.delta",
-                                        "item_id": item_id,
-                                        "output_index": output_index,
-                                        "delta": input,
-                                    }),
-                                ));
-                            }
-                            out.push(self.event(
-                                "response.custom_tool_call_input.done",
-                                json!({
-                                    "type": "response.custom_tool_call_input.done",
-                                    "item_id": item_id,
-                                    "call_id": call_id,
-                                    "name": custom_name,
-                                    "output_index": output_index,
-                                    "input": input,
-                                }),
-                            ));
-                        }
-                        RestoredResponsesTool::ToolSearch => {}
-                        RestoredResponsesTool::Function {
-                            name: restored_name,
-                            ..
-                        } => {
-                            if !deltas_emitted && !arguments.is_empty() {
-                                out.push(self.event(
-                                    "response.function_call_arguments.delta",
-                                    json!({
-                                        "type": "response.function_call_arguments.delta",
-                                        "item_id": item_id,
-                                        "output_index": output_index,
-                                        "delta": arguments,
-                                    }),
-                                ));
-                            }
-                            out.push(self.event(
-                                "response.function_call_arguments.done",
-                                json!({
-                                    "type": "response.function_call_arguments.done",
-                                    "item_id": item_id,
-                                    "name": restored_name,
-                                    "output_index": output_index,
-                                    "arguments": arguments,
-                                }),
-                            ));
-                        }
-                    }
-                }
                 let mut item = restored_tool_output_item(
                     &self.return_context,
                     &name,
@@ -254,45 +196,75 @@ impl ResponsesStreamOut {
                     &call_id,
                     arguments,
                     item_status,
-                );
+                )?;
                 if let Some(sig) = thought_signature {
                     item["thought_signature"] = json!(sig);
                 }
+                let text = match item["type"].as_str() {
+                    Some("function_call") => {
+                        Some(("arguments", "response.function_call_arguments"))
+                    }
+                    Some("custom_tool_call") => Some(("input", "response.custom_tool_call_input")),
+                    _ => None,
+                };
+                if let Some((field, kind)) = text {
+                    let rest = item[field].as_str().and_then(|text| text.get(sent..));
+                    if let Some(rest) = rest.filter(|rest| !rest.is_empty()) {
+                        let kind = format!("{kind}.delta");
+                        out.push(self.event(
+                            &kind,
+                            json!({
+                                "type": kind,
+                                "item_id": item["id"],
+                                "output_index": output_index,
+                                "delta": rest,
+                            }),
+                        ));
+                    }
+                    if !failed {
+                        let kind = format!("{kind}.done");
+                        let mut done = json!({"type": kind, "item_id": item["id"]});
+                        if field == "input" {
+                            done["call_id"] = item["call_id"].clone();
+                        }
+                        done["name"] = item["name"].clone();
+                        done["output_index"] = output_index.into();
+                        done[field] = item[field].clone();
+                        out.push(self.event(&kind, done));
+                    }
+                }
                 self.completed_items
                     .push((output_index, slot, item.clone()));
-                out.push(self.event(
-                    "response.output_item.done",
-                    json!({
-                        "type": "response.output_item.done",
-                        "output_index": output_index,
-                        "item": item,
-                    }),
-                ));
+                // A client can run a call as soon as its item is done. One
+                // without its end is only in the output of the last event.
+                if !failed {
+                    out.push(self.event(
+                        "response.output_item.done",
+                        json!({
+                            "type": "response.output_item.done",
+                            "output_index": output_index,
+                            "item": item,
+                        }),
+                    ));
+                }
             }
         }
-        out
+        Ok(out)
     }
 
-    fn close_all_open(&mut self) -> Vec<OutboundSseFrame> {
-        self.close_all_open_with_status(false)
-    }
-
-    fn close_all_open_failed(&mut self) -> Vec<OutboundSseFrame> {
-        self.close_all_open_with_status(true)
-    }
-
-    fn close_all_open_with_status(&mut self, failed: bool) -> Vec<OutboundSseFrame> {
-        let mut slots: Vec<(u64, usize)> = self
+    /// The end of the reply also ends its text. A call needs its own end.
+    fn close_all_open(&mut self, failed: bool) -> Result<Vec<OutboundSseFrame>> {
+        let mut slots: Vec<_> = self
             .open_slots
             .iter()
-            .map(|(slot, open)| (open.output_index(), *slot))
+            .map(|(slot, open)| (open.output_index(), *slot, failed || open.is_cut_off()))
             .collect();
         slots.sort_unstable();
         let mut out = Vec::new();
-        for (_, slot) in slots {
-            out.extend(self.close_slot_with_status(slot, failed));
+        for (_, slot, failed) in slots {
+            out.extend(self.close_slot_with_status(slot, failed)?);
         }
-        out
+        Ok(out)
     }
 
     fn drain_sorted_output(&mut self) -> Vec<Value> {
@@ -301,9 +273,9 @@ impl ResponsesStreamOut {
         items.into_iter().map(|(_, _, item)| item).collect()
     }
 
-    pub(super) fn on_finish(&mut self, reason: IrStopReason) -> Vec<OutboundSseFrame> {
+    pub(super) fn on_finish(&mut self, reason: IrStopReason) -> Result<Vec<OutboundSseFrame>> {
         let mut out = self.ensure_created();
-        out.extend(self.close_all_open());
+        out.extend(self.close_all_open(false)?);
         self.terminal_sent = true;
 
         let (status, incomplete_reason) = match reason {
@@ -338,7 +310,7 @@ impl ResponsesStreamOut {
                 "response": response,
             }),
         ));
-        out
+        Ok(out)
     }
 
     pub(super) fn on_failed(
@@ -346,9 +318,9 @@ impl ResponsesStreamOut {
         code: Option<String>,
         message: String,
         raw_error: Option<Value>,
-    ) -> Vec<OutboundSseFrame> {
+    ) -> Result<Vec<OutboundSseFrame>> {
         let mut out = self.ensure_created();
-        out.extend(self.close_all_open_failed());
+        out.extend(self.close_all_open(true)?);
         self.terminal_sent = true;
         let mut response = self.response_envelope("failed");
         response["output"] = Value::Array(self.drain_sorted_output());
@@ -371,7 +343,7 @@ impl ResponsesStreamOut {
                 "response": response,
             }),
         ));
-        out
+        Ok(out)
     }
 }
 

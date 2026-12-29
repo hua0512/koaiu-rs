@@ -732,6 +732,9 @@ impl ResponseTranslator {
     /// a [`ReplyError`] and never looks like an answer. A stop for a token
     /// limit or a content filter is a complete reply.
     ///
+    /// Only Responses can mark a single call as unfinished. For any other
+    /// client such a call is left out if its arguments look complete.
+    ///
     /// A same-format body is not inspected. Its unmodified bytes are returned
     /// in their original allocation. Native Responses can require metadata
     /// repair and native Chat can request reasoning normalization.
@@ -960,11 +963,14 @@ impl ResponseTranslator {
         Ok(ir)
     }
 
-    fn encode_reply<B: JsonOutput>(&self, ir: IrResponse) -> Result<B> {
+    fn encode_reply<B: JsonOutput>(&self, mut ir: IrResponse) -> Result<B> {
         let DialectPair {
             client: to,
             upstream: from,
         } = self.pair;
+        if to != Dialect::OpenAiResponses {
+            ir.omit_misleading_calls();
+        }
         match to {
             Dialect::OpenAiResponses => {
                 B::value(dialects::responses::codec::encode_response(ir, from, self)?)
@@ -1047,6 +1053,9 @@ impl ResponseTranslator {
             })?;
         if let Some(stop) = whole.stop_sequence.take() {
             outbound.set_stop_sequence(stop);
+        }
+        if client != Dialect::OpenAiResponses {
+            whole.omit_misleading_calls();
         }
         let projection = self.replay_projection();
         for event in whole.into_events() {

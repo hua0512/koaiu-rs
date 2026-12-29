@@ -5,6 +5,7 @@ use serde_json::Value;
 
 pub(crate) mod codec;
 mod history;
+pub(crate) mod items;
 pub(crate) mod normalizer;
 mod reasoning_update;
 pub(crate) mod stream;

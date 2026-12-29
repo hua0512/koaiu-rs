@@ -3,7 +3,7 @@
 //! These merges work on the wire values, not on the IR, so fields that this
 //! crate does not know survive. Material that cannot be merged is an error.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde_json::{Map, Value, json};
 
@@ -11,16 +11,22 @@ use super::{ChatResponseNormalization, ResponseTranslator, normalize_chat_respon
 use crate::{
     Dialect, DialectError, Result,
     dialects::{
+        chat::calls::CallPlaces,
         gemini::{self, PartialFunctionCall, incomplete_partial_call_error},
         responses::{
-            normalizer::normalize_responses_done_terminal, terminal::ResponsesTerminalKind,
+            items::{
+                CHANGED_IDENTITY, CallText, ItemIds, LATE_ARGUMENTS, added_text, is_call_finished,
+                known_items, text_field, text_key,
+            },
+            normalizer::normalize_responses_done_terminal,
+            terminal::ResponsesTerminalKind,
         },
     },
     ir::{reply::Budget, value_nonempty},
     json_serialized_len,
     reasoning::ChatReasoningStream,
     sse::SseEvent,
-    tools::arguments::{completed_object, is_unfinished},
+    tools::arguments::{argument_text, completed_object, is_unfinished},
 };
 
 type Fields = Map<String, Value>;
@@ -160,6 +166,7 @@ struct ChatChoice {
     fields: Fields,
     message: Fields,
     calls: BTreeMap<u64, Fields>,
+    places: CallPlaces,
 }
 
 impl ChatMerge {
@@ -257,24 +264,12 @@ impl ChatChoice {
     }
 
     fn merge_call(&mut self, call: Value, budget: &mut Budget) -> Result<()> {
+        let (index, kept) = self.places.place(&call)?;
+        budget.charge(kept)?;
         let Value::Object(call) = call else {
             return Err(DialectError::UnexpectedShape("chat tool call"));
         };
-        // An entry without an index is a complete call of its own.
-        let next = self.calls.len() as u64;
-        let index = call.get("index").and_then(Value::as_u64).unwrap_or(next);
         let merged = self.calls.entry(index).or_default();
-        let id = |fields: &Fields| {
-            let id = fields.get("id").and_then(Value::as_str);
-            id.filter(|id| !id.is_empty()).map(str::to_owned)
-        };
-        if let (Some(old), Some(new)) = (id(merged), id(&call))
-            && old != new
-        {
-            return Err(DialectError::UnexpectedShape(
-                "Chat tool identity changed within a stream slot",
-            ));
-        }
         for (key, value) in call {
             if key != "index" {
                 grow(merged, &key, value, budget)?;
@@ -456,18 +451,265 @@ impl MessagesBlock {
 }
 
 /// The terminal event normally repeats the whole reply. Some backends leave
-/// its output empty, so the streamed items are kept until it arrives.
+/// its output or the text of its items empty, so the streamed items are kept
+/// until it arrives.
 #[derive(Default)]
 pub(super) struct ResponsesMerge {
-    items: BTreeMap<u64, ResponsesItem>,
+    items: BTreeMap<usize, ResponsesItem>,
+    ids: ItemIds,
+    /// The calls without a done event.
+    open_calls: BTreeSet<usize>,
     /// Output that no announced item owns.
     has_orphans: bool,
     response: Fields,
 }
 
+#[derive(Default)]
 struct ResponsesItem {
+    /// Empty if only the arguments of a call arrived.
     fields: Fields,
     is_done: bool,
+    /// Whether an event brought text of the item, besides the one that opens it.
+    has_text: bool,
+    /// A call keeps its text apart until all events agree on it.
+    call: Option<CallText>,
+}
+
+/// What names a call and its tool.
+const IDENTITY: [&str; 5] = ["type", "id", "call_id", "namespace", "name"];
+
+const CHANGED_TEXT: DialectError =
+    DialectError::UnexpectedShape("completed Responses text contradicts delivered text");
+const RESPONSES_ITEM: DialectError = DialectError::UnexpectedShape("responses output item");
+
+fn agree<T>(outcome: std::result::Result<T, &'static str>) -> Result<T> {
+    outcome.map_err(DialectError::UnexpectedShape)
+}
+
+fn call_of(item: &Fields) -> Option<CallText> {
+    match item.get("type").and_then(Value::as_str)? {
+        "function_call" | "tool_search_call" => Some(CallText::new(false)),
+        "custom_tool_call" => Some(CallText::new(true)),
+        _ => None,
+    }
+}
+
+/// Take over the text of a done event or of a finished item. The last event
+/// also shows whether the reply was cut short.
+fn end_call(
+    call: &mut CallText,
+    shown: &Fields,
+    is_cut_short: Option<bool>,
+    budget: &mut Budget,
+) -> Result<()> {
+    let added = agree(call.merge(shown.get(call.key())))?;
+    call.end(shown.get("status").and_then(Value::as_str), is_cut_short);
+    budget.charge(added)
+}
+
+/// Give the item of a call all of the text that is known.
+fn fill_call(call: &mut CallText, item: &mut Fields, budget: &mut Budget) -> Result<()> {
+    if call.has_ended() {
+        budget.charge(agree(call.finish())?)?;
+    } else {
+        call.cut();
+    }
+    let text = call.known();
+    let has_text = match item.get(call.key()) {
+        Some(Value::Object(object)) => !object.is_empty(),
+        shown => shown.and_then(Value::as_str) == Some(text),
+    };
+    // An empty object only held the place of arguments that never arrived.
+    let is_missing = !call.has_ended() && text.is_empty();
+    let is_place = is_missing && argument_text(item.get(call.key())).as_deref() == Some("{}");
+    if is_place || !has_text && !text.is_empty() {
+        item.insert(call.key().to_owned(), text.into());
+    }
+    Ok(())
+}
+
+impl ResponsesItem {
+    fn kind(&self) -> Option<&str> {
+        self.fields.get("type").and_then(Value::as_str)
+    }
+
+    /// Whether a copy can be this item, as far as its type says.
+    fn is_like(&self, copy: &Fields) -> bool {
+        match &self.call {
+            Some(call) => call_of(copy).is_some_and(|copy| copy.is_custom() == call.is_custom()),
+            None => self.kind() == copy.get("type").and_then(Value::as_str),
+        }
+    }
+
+    /// Fail if a call has another identity in a later copy.
+    fn check(&self, copy: &Fields) -> Result<()> {
+        let is_call = self.call.is_some() || call_of(copy).is_some();
+        let is_same = IDENTITY.iter().all(|key| {
+            let [old, new] = [&self.fields, copy].map(|fields| {
+                let text = fields.get(*key).and_then(Value::as_str);
+                text.unwrap_or_default()
+            });
+            old.is_empty() || new.is_empty() || old == new
+        });
+        // Arguments that came first already say which kind of call it is.
+        let is_kind = if self.call.is_some() {
+            copy.get("type").is_none_or(Value::is_null) || self.is_like(copy)
+        } else {
+            self.fields.is_empty()
+        };
+        let is_same = !is_call || is_same && is_kind;
+        agree(is_same.then_some(()).ok_or(CHANGED_IDENTITY))
+    }
+
+    /// The event that opens the item. A repeated one takes nothing back.
+    fn begin(&mut self, fields: Fields, budget: &mut Budget) -> Result<()> {
+        if let Some(call) = &mut self.call {
+            let status = fields.get("status").and_then(Value::as_str);
+            budget.charge(agree(call.begin(fields.get(call.key()), status))?)?;
+        } else if self.kind() != fields.get("type").and_then(Value::as_str) {
+            self.fields = fields;
+            self.is_done = false;
+            self.has_text = false;
+            return Ok(());
+        }
+        for (key, value) in fields {
+            if !self.fields.get(&key).is_some_and(value_nonempty) {
+                self.fields.insert(key, value);
+            }
+        }
+        Ok(())
+    }
+
+    /// Replace the item by a later copy. What was streamed stays where that
+    /// copy is empty.
+    fn replace(
+        &mut self,
+        mut fields: Fields,
+        is_cut_short: Option<bool>,
+        budget: &mut Budget,
+    ) -> Result<()> {
+        if let Some(call) = &mut self.call {
+            end_call(call, &fields, is_cut_short, budget)?;
+            for key in IDENTITY {
+                let known = self.fields.remove(key).filter(value_nonempty);
+                if let Some(known) = known.filter(|_| !fields.get(key).is_some_and(value_nonempty))
+                {
+                    fields.insert(key.to_owned(), known);
+                }
+            }
+        } else {
+            if self.is_done || self.has_text {
+                check_text(&fields, &self.fields)?;
+            }
+            keep_text(&mut fields, &mut self.fields);
+        }
+        self.fields = fields;
+        self.is_done = true;
+        Ok(())
+    }
+
+    /// The item as it is when the reply ends. `None` if it has no name.
+    fn end(mut self, is_cut_short: bool, budget: &mut Budget) -> Result<Option<Value>> {
+        if self.fields.is_empty() {
+            return if is_cut_short {
+                Ok(None)
+            } else {
+                Err(MISSING_OUTPUT)
+            };
+        }
+        let mut is_finished = !is_cut_short;
+        let mut says_so = self.is_done;
+        if let Some(call) = &mut self.call {
+            let status = self.fields.get("status").and_then(Value::as_str);
+            let is_said = is_call_finished(status, call.arguments(), Some(is_cut_short));
+            is_finished = call.end(None, Some(is_cut_short)) == Some(true);
+            says_so &= is_said == Some(is_finished);
+            fill_call(call, &mut self.fields, budget)?;
+        }
+        // Without the events, the item has to show whether it is complete.
+        if !says_so {
+            let status = if is_finished {
+                "completed"
+            } else {
+                "incomplete"
+            };
+            self.fields.insert("status".to_owned(), status.into());
+        }
+        Ok(Some(self.fields.into()))
+    }
+}
+
+/// The key of the displayed text of a content or summary part.
+fn part_key(part: &Value) -> &'static str {
+    if part.get("refusal").is_some() {
+        "refusal"
+    } else {
+        "text"
+    }
+}
+
+/// All text in a list of parts.
+fn text_of(list: Option<&Value>) -> impl Iterator<Item = u8> {
+    let parts = list.and_then(Value::as_array).into_iter().flatten();
+    let texts = parts.filter_map(|part| part.get(part_key(part))?.as_str());
+    texts.flat_map(str::bytes)
+}
+
+/// The two lists of parts in a message or a thought.
+const LISTS: [&str; 2] = ["summary", "content"];
+
+/// Fail if a later copy takes back text of a part. A part without text only
+/// holds its place, and the other list of a thought has its own text.
+fn check_text(new: &Fields, old: &Fields) -> Result<()> {
+    let is_same = LISTS.into_iter().all(|list| {
+        let lists = [old, new].map(|fields| fields.get(list));
+        let [old, new] = lists.map(|list| list.and_then(Value::as_array).into_iter().flatten());
+        let has_all = old.zip(new).all(|(old, new)| {
+            ["text", "refusal"].into_iter().all(|key| {
+                let [old, new] = [old, new].map(|part| text_field(part, key).unwrap_or_default());
+                added_text(old, new, true).is_some()
+            })
+        });
+        // Without their indices, the deltas can be split otherwise.
+        let [old, mut new] = lists.map(text_of);
+        has_all || old.into_iter().all(|byte| new.next() == Some(byte))
+    });
+    is_same.then_some(()).ok_or(CHANGED_TEXT)
+}
+
+/// Keep the streamed text of a message or a thought where a later copy of
+/// the item has none.
+fn keep_text(new: &mut Fields, old: &mut Fields) {
+    let is_missing = LISTS.map(|list| {
+        let has_text = text_of(old.get(list)).next().is_some();
+        // The copy can have the same text in the other list.
+        let is_shown = |copy| text_of(old.get(list)).eq(text_of(new.get(copy)));
+        has_text && !LISTS.into_iter().any(is_shown)
+    });
+    for (list, _) in LISTS
+        .into_iter()
+        .zip(is_missing)
+        .filter(|(_, is_missing)| *is_missing)
+    {
+        let Some(Value::Array(old)) = old.get_mut(list).map(Value::take) else {
+            continue;
+        };
+        match new.get_mut(list) {
+            Some(Value::Array(new)) if !new.is_empty() => {
+                for (new, mut old) in new.iter_mut().zip(old) {
+                    let key = part_key(&old);
+                    if new
+                        .get(part_key(new))
+                        .is_none_or(|text| !value_nonempty(text))
+                        && let (Some(new), Some(text)) = (new.as_object_mut(), old.get_mut(key))
+                    {
+                        new.insert(key.to_owned(), text.take());
+                    }
+                }
+            }
+            _ => drop(new.insert(list.to_owned(), old.into())),
+        }
+    }
 }
 
 impl ResponsesMerge {
@@ -485,13 +727,14 @@ impl ResponsesMerge {
         let kind = data.remove("type");
         let kind = kind.as_ref().and_then(Value::as_str);
         let index = data.get("output_index").and_then(Value::as_u64);
+        let index = index.and_then(|index| usize::try_from(index).ok());
         let part = |name: &str| {
             let index = data.get(name).and_then(Value::as_u64).unwrap_or(0);
             usize::try_from(index).unwrap_or(usize::MAX)
         };
         let (content_index, summary_index) = (part("content_index"), part("summary_index"));
         let kind = kind.or(event.event.as_deref()).unwrap_or_default();
-        let (list, at, part_kind, field) = match kind {
+        match kind {
             "response.completed" | "response.incomplete" => {
                 let Some(is_partial) = is_partial else {
                     return Ok(());
@@ -502,51 +745,199 @@ impl ResponsesMerge {
                 return self.end(response, is_partial, budget);
             }
             "response.output_item.added" | "response.output_item.done" => {
-                let (Some(index), Some(Value::Object(fields))) = (index, data.remove("item"))
-                else {
-                    return Err(DialectError::UnexpectedShape("responses output item"));
+                let Some(Value::Object(fields)) = data.remove("item") else {
+                    return Err(RESPONSES_ITEM);
                 };
                 for value in fields.values() {
                     budget.charge_json(value)?;
                 }
                 let is_done = kind == "response.output_item.done";
-                self.items.insert(index, ResponsesItem { fields, is_done });
-                return Ok(());
+                return self.show(index, fields, is_done, budget);
             }
-            "response.output_text.delta" => ("content", content_index, "output_text", "text"),
-            "response.refusal.delta" => ("content", content_index, "refusal", "refusal"),
-            "response.reasoning_text.delta" => ("content", content_index, "reasoning_text", "text"),
-            "response.reasoning_summary_text.delta" => {
-                ("summary", summary_index, "summary_text", "text")
-            }
-            "response.function_call_arguments.delta" => ("", 0, "", "arguments"),
-            "response.custom_tool_call_input.delta" => ("", 0, "", "input"),
+            _ => {}
+        }
+        let (name, is_whole) = match kind.rsplit_once('.') {
+            Some((name, "delta")) => (name, false),
+            Some((name, "done")) => (name, true),
             _ => return Ok(()),
         };
-        let delta = data.remove("delta").unwrap_or_default();
+        let field = |name| if is_whole { name } else { "delta" };
+        let (list, at, part_kind, key) = match name {
+            "response.function_call_arguments" => {
+                return self.push_call(false, index, &data, is_whole, budget);
+            }
+            "response.custom_tool_call_input" => {
+                return self.push_call(true, index, &data, is_whole, budget);
+            }
+            "response.output_text" => ("content", content_index, "output_text", "text"),
+            "response.refusal" => ("content", content_index, "refusal", "refusal"),
+            "response.reasoning_text" => ("content", content_index, "reasoning_text", "text"),
+            // The short name is only known with text.
+            "response.reasoning" if data.get(field("text")).is_some_and(Value::is_string) => {
+                ("content", content_index, "reasoning_text", "text")
+            }
+            "response.reasoning_summary_text" => ("summary", summary_index, "summary_text", "text"),
+            _ => return Ok(()),
+        };
+        let mut delta = data.remove(field(key)).unwrap_or_default();
+        let id = data.get("item_id").and_then(Value::as_str);
+        let index = index.or_else(|| self.ids.get(id?));
         let item = index.and_then(|index| self.items.get_mut(&index));
         let Some(item) = item else {
             self.has_orphans |= value_nonempty(&delta);
             return Ok(());
         };
-        if list.is_empty() {
-            return grow(&mut item.fields, field, delta, budget);
+        if is_whole {
+            // The whole text can go on where the deltas stopped.
+            let Some(text) = delta.as_str().filter(|text| !text.is_empty()) else {
+                return Ok(());
+            };
+            let part = item.fields.get(list).and_then(|parts| parts.get(at));
+            let known = part.and_then(|part| text_field(part, key));
+            let is_named = data.contains_key(if list == "summary" {
+                "summary_index"
+            } else {
+                "content_index"
+            });
+            let rest = added_text(known.unwrap_or_default(), text, is_named);
+            let rest = rest.ok_or(CHANGED_TEXT)?;
+            if item.is_done || rest.is_empty() {
+                return Ok(());
+            }
+            delta = rest.into();
         }
+        item.has_text |= value_nonempty(&delta);
         let parts = item.fields.entry(list).or_insert_with(|| json!([]));
-        let parts = parts
-            .as_array_mut()
-            .ok_or(DialectError::UnexpectedShape("responses output item"))?;
+        let parts = parts.as_array_mut().ok_or(RESPONSES_ITEM)?;
         if at == parts.len() {
-            let mut part = json!({"type": part_kind, field: ""});
+            let mut part = json!({"type": part_kind, key: ""});
             if part_kind == "output_text" {
                 part["annotations"] = json!([]);
             }
             parts.push(part);
         }
-        match parts.get_mut(at).and_then(Value::as_object_mut) {
-            Some(part) => grow(part, field, delta, budget),
-            None => Err(DialectError::UnexpectedShape("responses content index")),
+        let Some(part) = parts.get_mut(at).and_then(Value::as_object_mut) else {
+            return Err(DialectError::UnexpectedShape("responses content index"));
+        };
+        grow(part, key, delta, budget)
+    }
+
+    /// Take over the item of an event.
+    fn show(
+        &mut self,
+        index: Option<usize>,
+        fields: Fields,
+        is_done: bool,
+        budget: &mut Budget,
+    ) -> Result<()> {
+        let text = |key| {
+            fields
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+        };
+        let id = text("id");
+        let new_call = call_of(&fields);
+        let is_call = |index: usize| {
+            self.items
+                .get(&index)
+                .is_some_and(|item| item.call.is_some())
+        };
+        let place = index.or_else(|| self.ids.get(id?));
+        let known = if new_call.is_some() || place.is_some_and(is_call) {
+            let is_same = |index: &usize| {
+                let item = &self.items[index].fields;
+                item.is_empty() || item.get("call_id").and_then(Value::as_str) == text("call_id")
+            };
+            let open = self.open_calls.iter().copied().filter(is_same);
+            agree(self.ids.find_call(index, id, open))?
+        } else if place.is_none() && id.is_none() {
+            return Err(RESPONSES_ITEM);
+        } else {
+            place
+        };
+        let index = self.place(known, id, budget)?;
+        let item = self.items.entry(index).or_default();
+        item.check(&fields)?;
+        if item.call.is_none() {
+            item.call = new_call;
         }
+        if is_done {
+            self.open_calls.remove(&index);
+            return item.replace(fields, None, budget);
+        }
+        if item.call.is_some() && !item.is_done {
+            self.open_calls.insert(index);
+        }
+        item.begin(fields, budget)
+    }
+
+    /// Give an item its place. An unknown one without an index is the next.
+    fn place(
+        &mut self,
+        known: Option<usize>,
+        id: Option<&str>,
+        budget: &mut Budget,
+    ) -> Result<usize> {
+        let last = self.items.keys().next_back();
+        let next = || last.map_or(Some(0), |last| last.checked_add(1));
+        let index = known.or_else(next).ok_or(RESPONSES_ITEM)?;
+        if let Some(id) = id
+            && self.ids.get(id) != Some(index)
+        {
+            budget.charge(id.len())?;
+            self.ids.bind(id, index);
+        }
+        Ok(index)
+    }
+
+    /// The arguments of a function or the input of a free-form call.
+    fn push_call(
+        &mut self,
+        is_custom: bool,
+        index: Option<usize>,
+        data: &Fields,
+        is_whole: bool,
+        budget: &mut Budget,
+    ) -> Result<()> {
+        let key = if is_whole {
+            text_key(is_custom)
+        } else {
+            "delta"
+        };
+        if !data.get(key).is_some_and(value_nonempty) && !is_whole {
+            return Ok(());
+        }
+        let id = data.get("item_id").and_then(Value::as_str);
+        let id = id.filter(|id| !id.is_empty());
+        let is_kind = |item: &ResponsesItem| {
+            let call = item.call.as_ref();
+            call.is_some_and(|call| call.is_custom() == is_custom)
+        };
+        let open = self.open_calls.iter().copied();
+        let open = open.filter(|index| is_kind(&self.items[index]));
+        let known = agree(self.ids.find_call(index, id, open))?;
+        let index = self.place(known, id, budget)?;
+        let item = self.items.entry(index).or_default();
+        if item.fields.is_empty() && item.call.is_none() {
+            item.call = Some(CallText::new(is_custom));
+            self.open_calls.insert(index);
+        }
+        if !is_kind(item) {
+            return agree(Err(CHANGED_IDENTITY));
+        }
+        let Some(call) = &mut item.call else {
+            return Ok(());
+        };
+        if is_whole {
+            end_call(call, data, None, budget)?;
+            return item.check(data);
+        }
+        if item.is_done {
+            return agree(Err(LATE_ARGUMENTS));
+        }
+        let delta = data.get("delta").and_then(Value::as_str);
+        budget.charge(agree(call.push(delta.unwrap_or_default()))?)
     }
 
     fn end(&mut self, mut response: Fields, is_partial: bool, budget: &mut Budget) -> Result<()> {
@@ -557,28 +948,56 @@ impl ResponsesMerge {
             "completed"
         };
         response.insert("status".to_owned(), status.into());
-        if response.get("output").is_none_or(|v| !value_nonempty(v)) {
-            let mut output = Vec::with_capacity(self.items.len());
-            for mut item in std::mem::take(&mut self.items).into_values() {
-                if !item.is_done {
-                    if !is_partial {
-                        return Err(MISSING_OUTPUT);
-                    }
-                    item.fields.insert("status".to_owned(), "incomplete".into());
-                }
-                output.push(Value::Object(item.fields));
+        let mut items = std::mem::take(&mut self.items);
+        let output = response.get_mut("output").and_then(Value::as_array_mut);
+        let Some(output) = output.filter(|output| !output.is_empty()) else {
+            let mut output = Vec::with_capacity(items.len());
+            for item in items.into_values() {
+                output.extend(item.end(is_partial, budget)?);
             }
             if self.has_orphans {
                 return Err(MISSING_OUTPUT);
             }
             response.insert("output".to_owned(), output.into());
-        } else {
-            // The terminal repeats the items, so only one copy is kept.
-            self.items.clear();
-            *budget = budget.restarted();
-            for value in response.values() {
-                budget.charge_json(value)?;
+            self.response = response;
+            return Ok(());
+        };
+        // The terminal repeats the items, so only one copy is kept.
+        *budget = budget.restarted();
+        let calls = items.iter().filter(|(_, item)| item.call.is_some());
+        let calls = calls.filter_map(|(index, item)| {
+            let call_id = item.fields.get("call_id")?.as_str()?;
+            Some((*index, call_id))
+        });
+        let known = known_items(output, &self.ids, calls);
+        let taken: HashSet<_> = known.iter().flatten().copied().collect();
+        for (index, (item, known)) in output.iter_mut().zip(known).enumerate() {
+            budget.charge_json(item)?;
+            let here = items.get(&index).filter(|_| !taken.contains(&index));
+            let is_here =
+                here.is_some_and(|old| item.as_object().is_some_and(|item| old.is_like(item)));
+            let index = known.or(is_here.then_some(index));
+            let old = index.and_then(|index| items.remove(&index));
+            if old.as_ref().is_some_and(|old| old.call.is_some()) {
+                agree(self.ids.find(index, text_field(item, "id")))?;
             }
+            if let (Some(mut old), Some(fields)) = (old, item.as_object_mut()) {
+                old.check(fields)?;
+                let fields = std::mem::take(fields);
+                old.replace(fields, Some(is_partial), budget)?;
+                // It has fields, so it stays an item.
+                *item = old.end(is_partial, budget)?.unwrap_or_default();
+            }
+        }
+        // A copy without a call does not undo it.
+        for (index, item) in items.into_iter().filter(|(_, item)| item.call.is_some()) {
+            if let Some(item) = item.end(is_partial, budget)? {
+                budget.charge_json(&item)?;
+                output.insert(index.min(output.len()), item);
+            }
+        }
+        for (_, value) in response.iter().filter(|(key, _)| *key != "output") {
+            budget.charge_json(value)?;
         }
         self.response = response;
         Ok(())

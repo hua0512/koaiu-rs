@@ -4,25 +4,69 @@
 use std::borrow::Cow;
 
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::{
     Result,
-    dialects::responses::codec::reasoning_text,
+    dialects::responses::{codec::reasoning_text, items::added_text},
     ir::{
         IrAnnotation,
         stream::{
             EmptySeqOrNull, FastDeltaFacts, IrStreamEvent, NonNullU64, OutboundStream, Presence,
         },
     },
-    tools::arguments::argument_text,
-    translate::MAX_SSE_EVENT_BYTES,
 };
 
 use super::{
     MAX_RECOVERED_PARTS, MAX_RECOVERED_TEXT_BYTES, ResponsesSlotKind, ResponsesSlotState,
     ResponsesStreamIn,
 };
+
+/// The two lists of a reasoning item. Both describe the same thought, but
+/// neither is a copy of the other.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(super) enum Thought {
+    Summary,
+    Raw,
+}
+
+const CHANGED_REASONING: &str = "completed Responses reasoning contradicts delivered reasoning";
+
+/// The item, its list and the part in it.
+type ReasoningKey = (usize, Thought, usize);
+
+impl Thought {
+    /// The list that an event belongs to.
+    fn of(kind: &str) -> Self {
+        if kind.starts_with("response.reasoning_summary") {
+            Self::Summary
+        } else {
+            Self::Raw
+        }
+    }
+
+    fn other(self) -> Self {
+        match self {
+            Self::Summary => Self::Raw,
+            Self::Raw => Self::Summary,
+        }
+    }
+
+    /// The texts of the parts in an item, with their indices.
+    fn parts(self, item: &Value) -> impl Iterator<Item = (usize, &str)> {
+        let list = match self {
+            Self::Summary => item.get("summary"),
+            Self::Raw => item.get("content"),
+        };
+        let parts = list.and_then(Value::as_array).into_iter().flatten();
+        let parts = parts.enumerate().filter(move |(_, part)| {
+            self == Self::Summary
+                || part.get("type").and_then(Value::as_str) == Some("reasoning_text")
+        });
+        let texts = parts.filter_map(|(index, part)| Some((index, part.get("text")?.as_str()?)));
+        texts.filter(|(_, text)| !text.is_empty())
+    }
+}
 
 impl ResponsesStreamIn {
     pub(crate) fn try_push_raw_delta(
@@ -57,7 +101,7 @@ impl ResponsesStreamIn {
                         Err(_) => return Ok(None),
                     },
                     None => match frame.item_id.0.as_deref() {
-                        Some(id) => match self.item_output_indices.get(id).copied() {
+                        Some(id) => match self.item_ids.get(id) {
                             Some(slot) => slot,
                             None => {
                                 return if self.strict_indices {
@@ -93,13 +137,9 @@ impl ResponsesStreamIn {
                 }
                 let non_whitespace = !delta.trim().is_empty();
                 self.record_content(key, delta);
-                self.slots.entry(slot).or_insert(ResponsesSlotState {
-                    kind: ResponsesSlotKind::Message,
-                    closed: false,
-                    arguments_done: false,
-                    arguments_buffer: String::new(),
-                    emitted_replay: None,
-                });
+                self.slots
+                    .entry(slot)
+                    .or_insert(ResponsesSlotState::new(ResponsesSlotKind::Message));
                 outbound.push_into(
                     IrStreamEvent::TextDelta {
                         slot,
@@ -110,45 +150,42 @@ impl ResponsesStreamIn {
                 )?;
                 Ok(Some(FastDeltaFacts::ResponsesTextDelta { non_whitespace }))
             }
-            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+            "response.reasoning_summary_text.delta"
+            | "response.reasoning_text.delta"
+            | "response.reasoning.delta" => {
+                let list = Thought::of(kind);
                 let slot = match frame.output_index.0 {
-                    None => 0,
+                    None => {
+                        let id = frame.item_id.0.as_deref();
+                        match id.and_then(|id| self.item_ids.get(id)) {
+                            Some(slot) => slot,
+                            None => return Ok(None),
+                        }
+                    }
                     Some(index) => match usize::try_from(index) {
                         Ok(slot) => slot,
                         Err(_) => return Ok(Some(FastDeltaFacts::None)),
                     },
                 };
-                let summary_raw = frame.summary_index.0.or(frame.content_index.0);
-                let summary_index = match summary_raw {
-                    None => 0,
-                    Some(index) => match usize::try_from(index) {
-                        Ok(index) => index,
-                        Err(_) => return Ok(Some(FastDeltaFacts::None)),
-                    },
+                let [summary, raw] = [frame.summary_index.0, frame.content_index.0];
+                let index = match list {
+                    Thought::Summary => summary.or(raw),
+                    Thought::Raw => raw.or(summary),
+                };
+                let Ok(index) = usize::try_from(index.unwrap_or(0)) else {
+                    return Ok(Some(FastDeltaFacts::None));
                 };
                 let delta = frame.delta.as_deref().unwrap_or_default();
                 if delta.is_empty() {
                     return Ok(Some(FastDeltaFacts::None));
                 }
-                let key = (slot, summary_index);
                 if self.ensure_slot_capacity(slot).is_err()
-                    || self.check_reasoning_budget(key, delta.len()).is_err()
+                    || self.record_reasoning((slot, list, index), delta).is_err()
                 {
                     return Ok(None);
                 }
-                self.delivered_reasoning_bytes += delta.len();
-                self.delivered_reasoning
-                    .entry(key)
-                    .or_default()
-                    .push_str(delta);
                 if let std::collections::hash_map::Entry::Vacant(entry) = self.slots.entry(slot) {
-                    entry.insert(ResponsesSlotState {
-                        kind: ResponsesSlotKind::Reasoning,
-                        closed: false,
-                        arguments_done: false,
-                        arguments_buffer: String::new(),
-                        emitted_replay: None,
-                    });
+                    entry.insert(ResponsesSlotState::new(ResponsesSlotKind::Reasoning));
                     outbound
                         .push_into(IrStreamEvent::ReasoningStart { slot, replay: None }, out)?;
                 }
@@ -164,38 +201,16 @@ impl ResponsesStreamIn {
             "response.function_call_arguments.delta" => {
                 let output_index = frame.output_index.0;
                 let facts = FastDeltaFacts::ResponsesToolArgsDelta { output_index };
-                let slot = match output_index {
-                    Some(index) => match usize::try_from(index) {
-                        Ok(slot) => slot,
-                        Err(_) => return Ok(Some(facts)),
-                    },
-                    None => match frame.item_id.0.as_deref() {
-                        Some(id) => match self.item_output_indices.get(id).copied() {
-                            Some(slot) => slot,
-                            None => return Ok(Some(facts)),
-                        },
-                        None => 0,
-                    },
-                };
                 let delta = frame.delta.as_deref().unwrap_or_default();
                 if delta.is_empty() {
                     return Ok(Some(facts));
                 }
-                let Some(state) = self.slots.get(&slot) else {
-                    return Ok(Some(facts));
-                };
-                if state.kind != ResponsesSlotKind::FunctionCall
-                    || state.closed
-                    || state.arguments_done
-                {
-                    return Ok(Some(facts));
-                }
-                if self.retained_arguments_bytes.saturating_add(delta.len()) > MAX_SSE_EVENT_BYTES {
+                let Some(slot) = self.ready_function(output_index, frame.item_id.0.as_deref())
+                else {
                     return Ok(None);
-                }
-                self.retained_arguments_bytes += delta.len();
-                if let Some(state) = self.slots.get_mut(&slot) {
-                    state.arguments_buffer.push_str(delta);
+                };
+                if !self.push_ready(slot, delta) {
+                    return Ok(None);
                 }
                 outbound.push_into(
                     IrStreamEvent::ToolCallArgsDelta {
@@ -278,13 +293,9 @@ impl ResponsesStreamIn {
             return self.fail("invalid_response_text", msg);
         }
         self.record_content(key, delta);
-        self.slots.entry(slot).or_insert(ResponsesSlotState {
-            kind: ResponsesSlotKind::Message,
-            closed: false,
-            arguments_done: false,
-            arguments_buffer: String::new(),
-            emitted_replay: None,
-        });
+        self.slots
+            .entry(slot)
+            .or_insert(ResponsesSlotState::new(ResponsesSlotKind::Message));
         if refusal {
             vec![IrStreamEvent::RefusalDelta {
                 slot,
@@ -341,6 +352,10 @@ impl ResponsesStreamIn {
         refusal: bool,
         text: &str,
     ) -> Vec<IrStreamEvent> {
+        // An empty text only holds its place.
+        if text.is_empty() {
+            return Vec::new();
+        }
         let key = (slot, content_index, refusal);
         let delivered = self.delivered_content.get(&key).map_or("", String::as_str);
         let Some(suffix) = text.strip_prefix(delivered) else {
@@ -360,13 +375,9 @@ impl ResponsesStreamIn {
         }
         let suffix = suffix.to_owned();
         self.record_content(key, &suffix);
-        self.slots.entry(slot).or_insert(ResponsesSlotState {
-            kind: ResponsesSlotKind::Message,
-            closed: false,
-            arguments_done: false,
-            arguments_buffer: String::new(),
-            emitted_replay: None,
-        });
+        self.slots
+            .entry(slot)
+            .or_insert(ResponsesSlotState::new(ResponsesSlotKind::Message));
         if refusal {
             vec![IrStreamEvent::RefusalDelta { slot, text: suffix }]
         } else {
@@ -429,40 +440,65 @@ impl ResponsesStreamIn {
         }]
     }
 
-    fn reasoning_key(data: &Value) -> Option<(usize, usize)> {
+    /// The part of an event, and whether the event really names it.
+    fn reasoning_key(&mut self, kind: &str, data: &Value) -> Option<(ReasoningKey, bool)> {
+        let list = Thought::of(kind);
         let slot = match data.get("output_index") {
+            None => {
+                let id = data.get("item_id").and_then(Value::as_str);
+                let known = id.and_then(|id| self.item_ids.get(id));
+                self.has_unnamed_thoughts |= known.is_none();
+                known.unwrap_or(0)
+            }
+            Some(v) => usize::try_from(v.as_u64()?).ok()?,
+        };
+        let [own, other] = match list {
+            Thought::Summary => ["summary_index", "content_index"],
+            Thought::Raw => ["content_index", "summary_index"],
+        };
+        let part_index = data.get(own).or_else(|| data.get(other));
+        let index = match part_index {
             None => 0,
             Some(v) => usize::try_from(v.as_u64()?).ok()?,
         };
-        let summary_index = match data
-            .get("summary_index")
-            .or_else(|| data.get("content_index"))
-        {
-            None => 0,
-            Some(v) => usize::try_from(v.as_u64()?).ok()?,
-        };
-        Some((slot, summary_index))
+        Some(((slot, list, index), part_index.is_some()))
     }
 
-    fn check_reasoning_budget(
-        &self,
-        key: (usize, usize),
-        additional_bytes: usize,
+    fn record_reasoning(
+        &mut self,
+        (slot, list, index): ReasoningKey,
+        text: &str,
     ) -> std::result::Result<(), &'static str> {
-        if self
-            .delivered_reasoning_bytes
-            .saturating_add(additional_bytes)
-            > MAX_RECOVERED_TEXT_BYTES
-            || (!self.delivered_reasoning.contains_key(&key)
-                && self.delivered_reasoning.len() >= MAX_RECOVERED_PARTS)
-        {
+        let parts = self.delivered_reasoning.entry((slot, list)).or_default();
+        let count = self.delivered_reasoning_parts + usize::from(!parts.contains_key(&index));
+        let bytes = self.delivered_reasoning_bytes.saturating_add(text.len());
+        if bytes > MAX_RECOVERED_TEXT_BYTES || count > MAX_RECOVERED_PARTS {
             return Err("response reasoning exceeded stream limit");
         }
+        self.delivered_reasoning_parts = count;
+        self.delivered_reasoning_bytes = bytes;
+        parts.entry(index).or_default().push_str(text);
         Ok(())
     }
 
-    pub(super) fn on_reasoning_delta(&mut self, data: &Value) -> Vec<IrStreamEvent> {
-        let Some(key) = Self::reasoning_key(data) else {
+    fn send_reasoning(&mut self, slot: usize, text: String) -> Vec<IrStreamEvent> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        if let Err(msg) = self.ensure_slot_capacity(slot) {
+            return self.fail("invalid_response_text", msg);
+        }
+        let mut out = Vec::new();
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.slots.entry(slot) {
+            entry.insert(ResponsesSlotState::new(ResponsesSlotKind::Reasoning));
+            out.push(IrStreamEvent::ReasoningStart { slot, replay: None });
+        }
+        out.push(IrStreamEvent::ReasoningDelta { slot, text });
+        out
+    }
+
+    pub(super) fn on_reasoning_delta(&mut self, kind: &str, data: &Value) -> Vec<IrStreamEvent> {
+        let Some((key, _)) = self.reasoning_key(kind, data) else {
             return Vec::new();
         };
         let delta = data
@@ -472,130 +508,98 @@ impl ResponsesStreamIn {
         if delta.is_empty() {
             return Vec::new();
         }
-        if let Err(msg) = self.ensure_slot_capacity(key.0) {
+        if let Err(msg) = self.record_reasoning(key, delta) {
             return self.fail("invalid_response_text", msg);
         }
-        if let Err(msg) = self.check_reasoning_budget(key, delta.len()) {
-            return self.fail("invalid_response_text", msg);
-        }
-        self.delivered_reasoning_bytes += delta.len();
-        self.delivered_reasoning
-            .entry(key)
-            .or_default()
-            .push_str(delta);
-        let mut out = Vec::new();
-        if let std::collections::hash_map::Entry::Vacant(entry) = self.slots.entry(key.0) {
-            entry.insert(ResponsesSlotState {
-                kind: ResponsesSlotKind::Reasoning,
-                closed: false,
-                arguments_done: false,
-                arguments_buffer: String::new(),
-                emitted_replay: None,
-            });
-            out.push(IrStreamEvent::ReasoningStart {
-                slot: key.0,
-                replay: None,
-            });
-        }
-        out.push(IrStreamEvent::ReasoningDelta {
-            slot: key.0,
-            text: delta.to_owned(),
-        });
-        out
+        self.send_reasoning(key.0, delta.to_owned())
     }
 
-    pub(super) fn on_reasoning_done(&mut self, data: &Value) -> Vec<IrStreamEvent> {
-        let Some(key) = Self::reasoning_key(data) else {
+    pub(super) fn on_reasoning_done(&mut self, kind: &str, data: &Value) -> Vec<IrStreamEvent> {
+        let Some((key, is_named)) = self.reasoning_key(kind, data) else {
             return Vec::new();
         };
-        let Some(text) = data.get("text").and_then(Value::as_str) else {
-            return Vec::new();
+        let text = data.get("text").and_then(Value::as_str);
+        match self.complete_reasoning(key, text.unwrap_or_default(), is_named) {
+            Ok(rest) => self.send_reasoning(key.0, rest.to_owned()),
+            Err(msg) => self.fail("invalid_response_text", msg),
+        }
+    }
+
+    /// Take over the finished text of a part. The result is what no delta
+    /// delivered of it.
+    fn complete_reasoning<'a>(
+        &mut self,
+        key: ReasoningKey,
+        text: &'a str,
+        is_named: bool,
+    ) -> std::result::Result<&'a str, &'static str> {
+        let (slot, list, index) = key;
+        let rest = match self.delivered_reasoning.get(&(slot, list)) {
+            Some(parts) => {
+                let delivered = parts.get(&index).map_or("", String::as_str);
+                match added_text(delivered, text, is_named) {
+                    Some(rest) => rest,
+                    None if self.has_unnamed_thoughts => "",
+                    None => return Err(CHANGED_REASONING),
+                }
+            }
+            // A summary next to streamed raw reasoning is a second description
+            // of the same thought, not a continuation.
+            None if self.delivered_reasoning.contains_key(&(slot, list.other())) => "",
+            None => text,
         };
-        let delivered = self
-            .delivered_reasoning
-            .get(&key)
-            .map_or("", String::as_str);
-        let Some(suffix) = text.strip_prefix(delivered) else {
-            return Vec::new();
-        };
-        if suffix.is_empty() {
-            return Vec::new();
+        if !rest.is_empty() {
+            self.record_reasoning(key, rest)?;
         }
-        if let Err(msg) = self.ensure_slot_capacity(key.0) {
-            return self.fail("invalid_response_text", msg);
-        }
-        let suffix = suffix.to_owned();
-        if let Err(msg) = self.check_reasoning_budget(key, suffix.len()) {
-            return self.fail("invalid_response_text", msg);
-        }
-        self.delivered_reasoning_bytes += suffix.len();
-        self.delivered_reasoning
-            .entry(key)
-            .or_default()
-            .push_str(&suffix);
-        let mut out = Vec::new();
-        if let std::collections::hash_map::Entry::Vacant(entry) = self.slots.entry(key.0) {
-            entry.insert(ResponsesSlotState {
-                kind: ResponsesSlotKind::Reasoning,
-                closed: false,
-                arguments_done: false,
-                arguments_buffer: String::new(),
-                emitted_replay: None,
-            });
-            out.push(IrStreamEvent::ReasoningStart {
-                slot: key.0,
-                replay: None,
-            });
-        }
-        out.push(IrStreamEvent::ReasoningDelta {
-            slot: key.0,
-            text: suffix,
-        });
-        out
+        Ok(rest)
     }
 
     /// Emit the part of a finished item's text that no delta delivered.
     pub(super) fn recover_reasoning(&mut self, slot: usize, item: &Value) -> Vec<IrStreamEvent> {
-        let text = reasoning_text(item);
-        let mut delivered: Vec<_> = self
-            .delivered_reasoning
-            .iter()
-            .filter(|((owner, _), _)| *owner == slot)
-            .map(|((_, index), text)| (*index, text.as_str()))
-            .collect();
-        delivered.sort_unstable();
-        let index = delivered.last().map_or(0, |(index, _)| *index);
-        let delivered: String = delivered.into_iter().map(|(_, text)| text).collect();
-        // A summary next to streamed raw reasoning is a second description of
-        // the same thought, not a continuation.
-        let Some(rest) = text.strip_prefix(&delivered) else {
-            return Vec::new();
-        };
-        self.on_reasoning_delta(&json!({
-            "output_index": slot, "summary_index": index, "delta": rest,
-        }))
+        match self.complete_thought(slot, item) {
+            Ok(rest) => self.send_reasoning(slot, rest),
+            Err(msg) => self.fail("invalid_response_text", msg),
+        }
     }
 
-    /// Close a call that the reply ended before its arguments were complete.
-    pub(super) fn on_args_cut_off(&mut self, slot: usize, arguments: &str) -> Vec<IrStreamEvent> {
-        let Some(state) = self.slots.get_mut(&slot).filter(|state| !state.closed) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        let rest = arguments.strip_prefix(state.arguments_buffer.as_str());
-        if let Some(rest) = rest.filter(|rest| !rest.is_empty()) {
-            state.arguments_buffer.push_str(rest);
-            out.push(IrStreamEvent::ToolCallArgsDelta {
-                slot,
-                delta: rest.to_owned(),
-            });
+    /// Like [`Self::complete_reasoning`] for a whole item.
+    fn complete_thought(
+        &mut self,
+        slot: usize,
+        item: &Value,
+    ) -> std::result::Result<String, &'static str> {
+        let mut rest = String::new();
+        let mut is_shown = false;
+        let mut delivered = String::new();
+        let mut last = (slot, Thought::Summary, 0);
+        for list in [Thought::Summary, Thought::Raw] {
+            if let Some(parts) = self.delivered_reasoning.get(&(slot, list)) {
+                let known: String = parts.values().map(String::as_str).collect();
+                let shown: String = list.parts(item).map(|(_, text)| text).collect();
+                let index = parts.keys().next_back().copied().unwrap_or_default();
+                is_shown |= !shown.is_empty();
+                delivered.push_str(&known);
+                last = (slot, list, index);
+                // Without their indices, the deltas can be split otherwise.
+                if let Some(more) = added_text(&known, &shown, true) {
+                    self.record_reasoning(last, more)?;
+                    rest.push_str(more);
+                    continue;
+                }
+            }
+            for (index, text) in list.parts(item) {
+                rest.push_str(self.complete_reasoning((slot, list, index), text, true)?);
+            }
         }
-        state.closed = true;
-        out.push(IrStreamEvent::ToolCallIncomplete { slot });
-        if let Err(msg) = self.charge_arguments_bytes(rest.map_or(0, str::len)) {
-            return self.fail("malformed_tool_arguments", msg);
+        if !is_shown && rest.is_empty() {
+            // The finished item can have the same text in its other list.
+            let text = reasoning_text(item);
+            rest = text.strip_prefix(&delivered).unwrap_or_default().to_owned();
+            if !rest.is_empty() {
+                self.record_reasoning(last, &rest)?;
+            }
         }
-        out
+        Ok(rest)
     }
 
     pub(super) fn on_content_part_done(&mut self, data: &Value) -> Vec<IrStreamEvent> {
@@ -639,234 +643,6 @@ impl ResponsesStreamIn {
             }
         }
         out
-    }
-
-    pub(super) fn on_args_delta(&mut self, data: &Value) -> Vec<IrStreamEvent> {
-        let Ok(slot) = self.resolve_slot(data) else {
-            return Vec::new();
-        };
-        let delta = data
-            .get("delta")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if delta.is_empty() {
-            return Vec::new();
-        }
-        let Some(state) = self.slots.get(&slot) else {
-            return Vec::new();
-        };
-        if state.kind != ResponsesSlotKind::FunctionCall || state.closed || state.arguments_done {
-            return Vec::new();
-        }
-        if let Err(msg) = self.charge_arguments_bytes(delta.len()) {
-            return self.fail("malformed_tool_arguments", msg);
-        }
-        if let Some(state) = self.slots.get_mut(&slot) {
-            state.arguments_buffer.push_str(delta);
-        }
-        vec![IrStreamEvent::ToolCallArgsDelta {
-            slot,
-            delta: delta.to_owned(),
-        }]
-    }
-
-    pub(super) fn on_args_done(&mut self, data: &Value) -> Vec<IrStreamEvent> {
-        let Ok(slot) = self.resolve_slot(data) else {
-            return Vec::new();
-        };
-        let arguments = data.get("arguments");
-        let arguments = arguments.or_else(|| data.pointer("/item/arguments"));
-        let Some(arguments) = self.final_arguments(slot, arguments) else {
-            return Vec::new();
-        };
-        self.handle_args_done(slot, &arguments, false)
-    }
-
-    /// The text of the arguments with which a call ends. If that is an object,
-    /// text that was streamed before can have it in another spelling.
-    pub(super) fn final_arguments<'a>(
-        &self,
-        slot: usize,
-        arguments: Option<&'a Value>,
-    ) -> Option<Cow<'a, str>> {
-        let text = argument_text(arguments)?;
-        let streamed = self.slots.get(&slot).map(|state| &state.arguments_buffer);
-        let is_same = |streamed: &&String| {
-            arguments.is_some_and(Value::is_object)
-                && serde_json::from_str::<Value>(streamed).ok().as_ref() == arguments
-        };
-        let streamed = streamed.filter(is_same).cloned();
-        Some(streamed.map_or(text, Cow::Owned))
-    }
-
-    pub(super) fn on_custom_input_delta(&mut self, data: &Value) -> Vec<IrStreamEvent> {
-        let Ok(slot) = self.resolve_slot(data) else {
-            return Vec::new();
-        };
-        let delta = data
-            .get("delta")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if delta.is_empty() {
-            return Vec::new();
-        }
-        let Some(state) = self.slots.get(&slot) else {
-            return Vec::new();
-        };
-        if state.kind != ResponsesSlotKind::CustomToolCall || state.closed || state.arguments_done {
-            return Vec::new();
-        }
-        if let Err(msg) = self.charge_arguments_bytes(delta.len()) {
-            return self.fail("malformed_tool_arguments", msg);
-        }
-        if let Some(state) = self.slots.get_mut(&slot) {
-            state.arguments_buffer.push_str(delta);
-        }
-        Vec::new()
-    }
-
-    pub(super) fn on_custom_input_done(&mut self, data: &Value) -> Vec<IrStreamEvent> {
-        let Ok(slot) = self.resolve_slot(data) else {
-            return Vec::new();
-        };
-        let Some(input) = data
-            .get("input")
-            .or_else(|| data.pointer("/item/input"))
-            .and_then(Value::as_str)
-        else {
-            return Vec::new();
-        };
-        self.handle_custom_input_done(slot, input, false)
-    }
-
-    pub(super) fn handle_custom_input_done(
-        &mut self,
-        slot: usize,
-        input: &str,
-        close_item: bool,
-    ) -> Vec<IrStreamEvent> {
-        let Some(state) = self.slots.get_mut(&slot) else {
-            return Vec::new();
-        };
-        if state.kind != ResponsesSlotKind::CustomToolCall {
-            return Vec::new();
-        }
-        if state.closed {
-            return Vec::new();
-        }
-        if input.len() > MAX_SSE_EVENT_BYTES {
-            return self.fail(
-                "malformed_tool_arguments",
-                "tool arguments exceeded stream byte limit",
-            );
-        }
-        let wrapped = json!({ "input": input }).to_string();
-        let emit_delta = !state.arguments_done;
-        state.arguments_buffer = wrapped.clone();
-        state.arguments_done = true;
-        if close_item {
-            state.closed = true;
-        }
-        let mut out = Vec::new();
-        if emit_delta {
-            out.push(IrStreamEvent::ToolCallArgsDelta {
-                slot,
-                delta: wrapped.clone(),
-            });
-        }
-        out.push(IrStreamEvent::ToolCallDone {
-            slot,
-            final_arguments: Some(wrapped),
-            close_item,
-        });
-        out
-    }
-
-    pub(super) fn handle_args_done(
-        &mut self,
-        slot: usize,
-        arguments: &str,
-        close_item: bool,
-    ) -> Vec<IrStreamEvent> {
-        let (closed, arguments_done, existing_len) = {
-            let Some(state) = self.slots.get(&slot) else {
-                return Vec::new();
-            };
-            if state.kind != ResponsesSlotKind::FunctionCall {
-                return Vec::new();
-            }
-            (
-                state.closed,
-                state.arguments_done,
-                state.arguments_buffer.len(),
-            )
-        };
-        if arguments.len() > MAX_SSE_EVENT_BYTES {
-            return self.fail(
-                "malformed_tool_arguments",
-                "tool arguments exceeded stream byte limit",
-            );
-        }
-        if closed {
-            let agrees = {
-                let state = self.slots.get(&slot).expect("checked slot");
-                let no_arg_output = existing_len == 0 && !arguments_done;
-                if no_arg_output {
-                    arguments.trim().is_empty()
-                        || serde_json::from_str::<Value>(arguments).is_ok_and(|value| {
-                            value.as_object().is_some_and(serde_json::Map::is_empty)
-                        })
-                } else {
-                    arguments == state.arguments_buffer
-                }
-            };
-            if !agrees {
-                return self.fail(
-                    "malformed_tool_arguments",
-                    "completed tool arguments contradict emitted arguments",
-                );
-            }
-            return Vec::new();
-        }
-        if arguments.trim().is_empty() && existing_len == 0 {
-            if let Some(state) = self.slots.get_mut(&slot) {
-                state.arguments_done = true;
-                if close_item {
-                    state.closed = true;
-                }
-            }
-            return vec![IrStreamEvent::ToolCallDone {
-                slot,
-                final_arguments: Some(arguments.to_owned()),
-                close_item,
-            }];
-        }
-        let suffix_len = {
-            let state = self.slots.get(&slot).expect("checked slot");
-            let Some(suffix) = arguments.strip_prefix(state.arguments_buffer.as_str()) else {
-                return self.fail(
-                    "malformed_tool_arguments",
-                    "completed tool arguments contradict emitted arguments",
-                );
-            };
-            suffix.len()
-        };
-        if let Err(msg) = self.charge_arguments_bytes(suffix_len) {
-            return self.fail("malformed_tool_arguments", msg);
-        }
-        if let Some(state) = self.slots.get_mut(&slot) {
-            let suffix = &arguments[state.arguments_buffer.len()..];
-            state.arguments_buffer.push_str(suffix);
-            state.arguments_done = true;
-            if close_item {
-                state.closed = true;
-            }
-        }
-        vec![IrStreamEvent::ToolCallDone {
-            slot,
-            final_arguments: Some(arguments.to_owned()),
-            close_item,
-        }]
     }
 }
 

@@ -10,8 +10,10 @@ use crate::{
     diagnostics::{ConversionCode, ConversionDiagnostic},
     dialects::{
         chat::{
-            ThinkTagSplitter, chat_choice_error,
-            codec::{chat_reasoning_text, non_empty_arguments, normalize_chat_annotation},
+            ThinkTagSplitter,
+            calls::CallPlaces,
+            chat_choice_error,
+            codec::{chat_reasoning_text, normalize_chat_annotation},
             response,
         },
         responses,
@@ -24,7 +26,7 @@ use crate::{
         },
     },
     sse::SseEvent,
-    tools::arguments::{argument_text, is_unfinished},
+    tools::arguments::{argument_text, wrap_input},
     translate::MAX_SSE_EVENT_BYTES,
     usage::{self, Readings},
 };
@@ -79,6 +81,7 @@ pub(crate) struct ChatStreamIn {
     think_tags: ThinkTagSplitter,
     message_slot: Option<usize>,
     tool_calls: BTreeMap<u64, StreamChatToolCall>,
+    call_places: CallPlaces,
     /// The only call came in the legacy field `function_call`.
     is_legacy_call: bool,
     accumulated_bytes: usize,
@@ -109,6 +112,7 @@ impl ChatStreamIn {
             think_tags: ThinkTagSplitter::default(),
             message_slot: None,
             tool_calls: BTreeMap::new(),
+            call_places: CallPlaces::default(),
             is_legacy_call: false,
             accumulated_bytes: 0,
             finish_reason: None,
@@ -379,9 +383,19 @@ impl ChatStreamIn {
 
         // Flush and close all tool calls in deterministic index order.
         for call in self.tool_calls.values_mut() {
-            if stops_early && !call.is_custom && is_unfinished(&call.arguments) {
+            // Free-form input has no visible end, so only the reply proves it.
+            let is_unfinished = stops_early
+                && (call.is_custom
+                    || response::is_cut_off(&self.return_context, &call.name, &call.arguments));
+            if is_unfinished {
                 call.announce(false, &mut out);
                 if call.announced {
+                    if call.is_custom {
+                        out.push(IrStreamEvent::ToolCallArgsDelta {
+                            slot: call.slot,
+                            delta: wrap_input(&call.arguments, false),
+                        });
+                    }
                     out.push(IrStreamEvent::ToolCallIncomplete { slot: call.slot });
                 }
                 continue;
@@ -389,14 +403,14 @@ impl ChatStreamIn {
             call.announce(true, &mut out);
             let arguments = std::mem::take(&mut call.arguments);
             let arguments = if call.is_custom {
-                let wrapped = json!({ "input": arguments }).to_string();
+                let wrapped = wrap_input(&arguments, true);
                 out.push(IrStreamEvent::ToolCallArgsDelta {
                     slot: call.slot,
                     delta: wrapped.clone(),
                 });
                 wrapped
             } else {
-                non_empty_arguments(arguments)
+                response::whole_arguments(&self.return_context, &call.name, arguments)
             };
             out.push(IrStreamEvent::ToolCallDone {
                 slot: call.slot,
@@ -676,10 +690,8 @@ impl ChatStreamIn {
         tool_call: &Value,
         out: &mut Vec<IrStreamEvent>,
     ) -> Result<()> {
-        let index = tool_call
-            .get("index")
-            .and_then(Value::as_u64)
-            .unwrap_or(self.tool_calls.len() as u64);
+        let (index, kept) = self.call_places.place(tool_call)?;
+        self.charge_bytes(kept)?;
         let stored = self.tool_calls.get(&index);
         let is_new = stored.is_none();
         if is_new && self.tool_calls.len() >= MAX_CHAT_STREAM_SLOTS {
@@ -687,25 +699,14 @@ impl ChatStreamIn {
                 "chat stream exceeded tool call slot limit",
             ));
         }
-        if let Some(call) = stored {
-            let changed_id = tool_call
-                .get("id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| {
-                    !id.is_empty() && id != call.id && (call.announced || !call.id.is_empty())
-                });
-            let changed_kind = if call.is_custom {
-                tool_call.get("function").is_some_and(Value::is_object)
-                    || tool_call.get("type").and_then(Value::as_str) == Some("function")
-            } else {
-                tool_call.get("custom").is_some_and(Value::is_object)
-                    || tool_call.get("type").and_then(Value::as_str) == Some("custom")
-            };
-            if changed_id || changed_kind {
-                return Err(DialectError::UnexpectedShape(
-                    "Chat tool identity changed within a stream slot",
-                ));
-            }
+        // The client already has the call without an ID.
+        if stored.is_some_and(|call| call.announced && call.id.is_empty())
+            && let Some(Value::String(id)) = tool_call.get("id")
+            && !id.is_empty()
+        {
+            return Err(DialectError::UnexpectedShape(
+                "Chat tool identity changed within a stream slot",
+            ));
         }
         let is_custom = stored.is_some_and(|call| call.is_custom)
             || tool_call.get("type").and_then(Value::as_str) == Some("custom")
@@ -717,11 +718,7 @@ impl ChatStreamIn {
             .get("name")
             .and_then(Value::as_str)
             .filter(|name| !name.is_empty())
-            .filter(|name| {
-                stored.is_none_or(|call| {
-                    call.name.is_empty() || (!call.announced && call.name != *name)
-                })
-            })
+            .filter(|_| stored.is_none_or(|call| call.name.is_empty()))
             .unwrap_or_default();
         let delta = if is_custom {
             payload.get("input").and_then(Value::as_str).map(Into::into)

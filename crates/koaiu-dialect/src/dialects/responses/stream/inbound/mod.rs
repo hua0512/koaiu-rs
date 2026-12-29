@@ -1,31 +1,32 @@
 //! OpenAI Responses SSE → [`crate::ir::stream::IrStreamEvent`] inbound decoder.
 
+mod calls;
 mod deltas;
 mod terminal;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::Value;
 
 use crate::{
     Dialect, Result,
     dialects::responses::{
-        is_server_side_custom_tool_call,
+        items::{ItemIds, ToolNames},
         normalizer::json_timestamp_u64,
         terminal::{ResponsesTerminalKind, is_statusless_request_error, responses_failure},
     },
-    ir::{
-        IrReasoningReplay, IrUsage, TOOL_SEARCH_PROXY_NAME, joined_text::JoinedText,
-        stream::IrStreamEvent,
-    },
+    ir::{IrReasoningReplay, IrUsage, joined_text::JoinedText, stream::IrStreamEvent},
     sse::SseEvent,
     translate::MAX_SSE_EVENT_BYTES,
     usage::{self, Readings},
 };
 
 use super::MAX_RECOVERED_PARTS;
+use calls::{Call, Shown};
+use deltas::Thought;
 
 const MAX_RECOVERED_TEXT_BYTES: usize = 4 * 1024 * 1024;
+const TOO_MANY_ITEMS: &str = "response item count exceeded stream limit";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ResponsesSlotKind {
@@ -33,6 +34,8 @@ enum ResponsesSlotKind {
     Reasoning,
     FunctionCall,
     CustomToolCall,
+    /// A call that the provider runs. Clients do not see it.
+    ServerCall,
     WebSearch,
     Ignored,
 }
@@ -40,10 +43,23 @@ enum ResponsesSlotKind {
 #[derive(Debug)]
 struct ResponsesSlotState {
     kind: ResponsesSlotKind,
+    /// An event showed the item itself, not only its content.
+    is_announced: bool,
     closed: bool,
-    arguments_done: bool,
-    arguments_buffer: String,
     emitted_replay: Option<IrReasoningReplay>,
+    call: Call,
+}
+
+impl ResponsesSlotState {
+    fn new(kind: ResponsesSlotKind) -> Self {
+        Self {
+            kind,
+            is_announced: false,
+            closed: false,
+            emitted_replay: None,
+            call: Call::default(),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -58,8 +74,10 @@ pub(crate) struct ResponsesStreamIn {
     model: String,
     created_at: Option<u64>,
     service_tier: Option<String>,
-    item_output_indices: HashMap<String, usize>,
-    item_index_bytes: usize,
+    item_ids: ItemIds,
+    tool_names: ToolNames,
+    /// Bytes of the IDs and names that are kept.
+    item_bytes: usize,
     slots: HashMap<usize, ResponsesSlotState>,
     retained_arguments_bytes: usize,
     delivered_content: HashMap<(usize, usize, bool), String>,
@@ -68,8 +86,13 @@ pub(crate) struct ResponsesStreamIn {
     joined_text: HashMap<usize, JoinedText<usize>>,
     /// Annotations sent for each text part, as the provider wrote them.
     delivered_annotations: HashMap<(usize, usize), Vec<Value>>,
-    delivered_reasoning: HashMap<(usize, usize), String>,
+    /// The parts of each list of each item.
+    delivered_reasoning: HashMap<(usize, Thought), BTreeMap<usize, String>>,
+    delivered_reasoning_parts: usize,
     delivered_reasoning_bytes: usize,
+    /// Reasoning came without the place or the known ID of its item. What is
+    /// kept as one item can be several, which do not contradict each other.
+    has_unnamed_thoughts: bool,
     delivered_opaque_bytes: usize,
     delivered_opaque_materials: usize,
     delivered_signature_bytes: usize,
@@ -153,17 +176,29 @@ impl ResponsesStreamIn {
             "response.output_text.done" => self.on_content_done(data, false),
             "response.refusal.done" => self.on_content_done(data, true),
             "response.output_text.annotation.added" => self.on_annotation_added(data),
-            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                self.on_reasoning_delta(data)
-            }
-            "response.reasoning_summary_text.done" | "response.reasoning_text.done" => {
-                self.on_reasoning_done(data)
-            }
+            "response.reasoning_summary_text.delta"
+            | "response.reasoning_text.delta"
+            | "response.reasoning.delta" => self.on_reasoning_delta(kind, data),
+            "response.reasoning_summary_text.done"
+            | "response.reasoning_text.done"
+            | "response.reasoning.done" => self.on_reasoning_done(kind, data),
             "response.content_part.done" => self.on_content_part_done(data),
-            "response.function_call_arguments.delta" => self.on_args_delta(data),
-            "response.function_call_arguments.done" => self.on_args_done(data),
-            "response.custom_tool_call_input.delta" => self.on_custom_input_delta(data),
-            "response.custom_tool_call_input.done" => self.on_custom_input_done(data),
+            "response.function_call_arguments.delta" => {
+                let outcome = self.on_call_delta(ResponsesSlotKind::FunctionCall, data);
+                self.settle(outcome)
+            }
+            "response.function_call_arguments.done" => {
+                let outcome = self.on_call_text_done(ResponsesSlotKind::FunctionCall, data);
+                self.settle(outcome)
+            }
+            "response.custom_tool_call_input.delta" => {
+                let outcome = self.on_call_delta(ResponsesSlotKind::CustomToolCall, data);
+                self.settle(outcome)
+            }
+            "response.custom_tool_call_input.done" => {
+                let outcome = self.on_call_text_done(ResponsesSlotKind::CustomToolCall, data);
+                self.settle(outcome)
+            }
             "response.output_item.done" => self.on_item_done(data),
             "response.completed" | "response.done" | "response.incomplete" => {
                 match ResponsesTerminalKind::read(event.event.as_deref(), data) {
@@ -200,8 +235,9 @@ impl ResponsesStreamIn {
     }
 
     fn clear_buffers(&mut self) {
-        self.item_output_indices.clear();
-        self.item_index_bytes = 0;
+        self.item_ids = ItemIds::default();
+        self.tool_names = ToolNames::default();
+        self.item_bytes = 0;
         self.slots.clear();
         self.retained_arguments_bytes = 0;
         self.delivered_content.clear();
@@ -209,6 +245,8 @@ impl ResponsesStreamIn {
         self.joined_text.clear();
         self.delivered_annotations.clear();
         self.delivered_reasoning.clear();
+        self.delivered_reasoning_parts = 0;
+        self.has_unnamed_thoughts = false;
         self.delivered_reasoning_bytes = 0;
         self.delivered_signature_bytes = 0;
         self.search_calls.clear();
@@ -217,7 +255,7 @@ impl ResponsesStreamIn {
 
     fn ensure_slot_capacity(&self, slot: usize) -> std::result::Result<(), &'static str> {
         if !self.slots.contains_key(&slot) && self.slots.len() >= MAX_RECOVERED_PARTS {
-            return Err("response item count exceeded stream limit");
+            return Err(TOO_MANY_ITEMS);
         }
         Ok(())
     }
@@ -244,6 +282,25 @@ impl ResponsesStreamIn {
             return Err("tool arguments exceeded stream byte limit");
         }
         self.retained_arguments_bytes += additional;
+        Ok(())
+    }
+
+    fn charge_item_bytes(&mut self, additional: usize) -> std::result::Result<(), &'static str> {
+        if self.item_bytes.saturating_add(additional) > MAX_RECOVERED_TEXT_BYTES {
+            return Err(TOO_MANY_ITEMS);
+        }
+        self.item_bytes += additional;
+        Ok(())
+    }
+
+    fn bind_item(&mut self, id: &str, slot: usize) -> std::result::Result<(), &'static str> {
+        if self.item_ids.get(id).is_none() {
+            if self.item_ids.len() >= MAX_RECOVERED_PARTS {
+                return Err(TOO_MANY_ITEMS);
+            }
+            self.charge_item_bytes(id.len())?;
+        }
+        self.item_ids.bind(id, slot);
         Ok(())
     }
 
@@ -340,8 +397,7 @@ impl ResponsesStreamIn {
         if let Some(id) = data.get("item_id") {
             return id
                 .as_str()
-                .and_then(|id| self.item_output_indices.get(id))
-                .copied()
+                .and_then(|id| self.item_ids.get(id))
                 .ok_or("unknown response item ID");
         }
         Ok(0)
@@ -364,175 +420,56 @@ impl ResponsesStreamIn {
     }
 
     fn on_item_added(&mut self, data: &Value) -> Vec<IrStreamEvent> {
+        let item = data.get("item").unwrap_or(&Value::Null);
+        if self.is_call_event(data, item) {
+            let outcome = self.on_call_item(Shown::Added, data, item);
+            return self.settle(outcome);
+        }
         let Some(slot) = Self::resolve_explicit_slot(data) else {
             return Vec::new();
         };
-        if let Err(msg) = self.ensure_slot_capacity(slot) {
+        let id = item.get("id").and_then(Value::as_str);
+        let id = id.filter(|id| !id.is_empty());
+        let bound = id.map_or(Ok(()), |id| self.bind_item(id, slot));
+        if let Err(msg) = self.ensure_slot_capacity(slot).and(bound) {
             return self.fail("invalid_response_text", msg);
         }
-        let item = data.get("item").unwrap_or(&Value::Null);
-        if let Some(id) = item.get("id").and_then(Value::as_str) {
-            if !self.item_output_indices.contains_key(id) {
-                if self.item_output_indices.len() >= MAX_RECOVERED_PARTS
-                    || self.item_index_bytes.saturating_add(id.len()) > MAX_RECOVERED_TEXT_BYTES
-                {
-                    return self.fail(
-                        "invalid_response_text",
-                        "response item count exceeded stream limit",
-                    );
-                }
-                self.item_index_bytes += id.len();
-                self.item_output_indices.insert(id.to_owned(), slot);
-            } else if let Some(entry) = self.item_output_indices.get_mut(id) {
-                *entry = slot;
-            }
-        }
-
-        let item_type = item.get("type").and_then(Value::as_str);
-
-        match item_type {
+        let mut out = Vec::new();
+        let mut state = ResponsesSlotState::new(match item.get("type").and_then(Value::as_str) {
             Some("reasoning") => {
-                let mut out = Vec::new();
-                let initial_replay = match self.extract_reasoning_replay(slot, item) {
+                let replay = match self.extract_reasoning_replay(slot, item) {
                     Ok(replay) => replay,
                     Err(msg) => return self.fail("invalid_response_text", msg),
                 };
-                if let Some(existing) = self.slots.get_mut(&slot) {
-                    // Duplicate `output_item.added` on an existing reasoning slot
-                    // (e.g. re-sending identical replay material) is a no-op once
-                    // replay deduplication passed.
-                    if existing.kind == ResponsesSlotKind::Reasoning {
-                        if let Some(replay) = initial_replay {
-                            existing.emitted_replay = Some(replay.clone());
-                            out.push(IrStreamEvent::ReasoningReplay { slot, replay });
-                        }
-                        return out;
-                    }
-                }
-                self.slots.insert(
-                    slot,
-                    ResponsesSlotState {
-                        kind: ResponsesSlotKind::Reasoning,
-                        closed: false,
-                        arguments_done: false,
-                        arguments_buffer: String::new(),
-                        emitted_replay: initial_replay.clone(),
-                    },
-                );
-                out.push(IrStreamEvent::ReasoningStart {
-                    slot,
-                    replay: initial_replay,
-                });
-                out
-            }
-            // xAI server-side search calls (`xs_` / `as_`) fall through to
-            // `ResponsesSlotKind::Ignored` so later deltas and done events drop cleanly.
-            Some(tool_type @ ("function_call" | "custom_tool_call"))
-                if tool_type == "function_call" || !is_server_side_custom_tool_call(item) =>
-            {
-                let kind = if tool_type == "function_call" {
-                    ResponsesSlotKind::FunctionCall
-                } else {
-                    ResponsesSlotKind::CustomToolCall
-                };
-                let call_id = item
-                    .get("call_id")
-                    .or_else(|| item.get("id"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let name = item
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let thought_signature = match self
-                    .projection
-                    .tool_signature(item.get("thought_signature"))
+                // Duplicate `output_item.added` on an existing reasoning slot
+                // (e.g. re-sending identical replay material) is a no-op once
+                // replay deduplication passed.
+                if let Some(existing) = self.slots.get_mut(&slot)
+                    && existing.kind == ResponsesSlotKind::Reasoning
                 {
-                    Ok(signature) => signature,
-                    Err(error) => return self.fail("invalid_response_text", error.to_string()),
-                };
-                self.slots.insert(
-                    slot,
-                    ResponsesSlotState {
-                        kind,
-                        closed: false,
-                        arguments_done: false,
-                        arguments_buffer: String::new(),
-                        emitted_replay: None,
-                    },
-                );
-                vec![IrStreamEvent::ToolCallStart {
-                    slot,
-                    call_id,
-                    name,
-                    thought_signature,
-                }]
+                    existing.is_announced = true;
+                    if let Some(replay) = replay {
+                        existing.emitted_replay = Some(replay.clone());
+                        out.push(IrStreamEvent::ReasoningReplay { slot, replay });
+                    }
+                    return out;
+                }
+                out.push(IrStreamEvent::ReasoningStart { slot, replay });
+                ResponsesSlotKind::Reasoning
             }
-            Some("tool_search_call") => {
-                let call_id = item
-                    .get("call_id")
-                    .or_else(|| item.get("id"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                self.slots.insert(
-                    slot,
-                    ResponsesSlotState {
-                        kind: ResponsesSlotKind::FunctionCall,
-                        closed: false,
-                        arguments_done: false,
-                        arguments_buffer: String::new(),
-                        emitted_replay: None,
-                    },
-                );
-                vec![IrStreamEvent::ToolCallStart {
-                    slot,
-                    call_id,
-                    name: TOOL_SEARCH_PROXY_NAME.to_owned(),
-                    thought_signature: None,
-                }]
-            }
-            Some("web_search_call") => {
-                self.slots.insert(
-                    slot,
-                    ResponsesSlotState {
-                        kind: ResponsesSlotKind::WebSearch,
-                        closed: false,
-                        arguments_done: false,
-                        arguments_buffer: String::new(),
-                        emitted_replay: None,
-                    },
-                );
-                Vec::new()
-            }
+            Some("web_search_call") => ResponsesSlotKind::WebSearch,
             Some("message") => {
-                self.slots.insert(
-                    slot,
-                    ResponsesSlotState {
-                        kind: ResponsesSlotKind::Message,
-                        closed: false,
-                        arguments_done: false,
-                        arguments_buffer: String::new(),
-                        emitted_replay: None,
-                    },
-                );
-                vec![IrStreamEvent::TextStart { slot }]
+                out.push(IrStreamEvent::TextStart { slot });
+                ResponsesSlotKind::Message
             }
-            _ => {
-                self.slots.insert(
-                    slot,
-                    ResponsesSlotState {
-                        kind: ResponsesSlotKind::Ignored,
-                        closed: true,
-                        arguments_done: false,
-                        arguments_buffer: String::new(),
-                        emitted_replay: None,
-                    },
-                );
-                Vec::new()
-            }
+            _ => ResponsesSlotKind::Ignored,
+        });
+        state.is_announced = true;
+        state.closed = state.kind == ResponsesSlotKind::Ignored;
+        if let Some(IrStreamEvent::ReasoningStart { replay, .. }) = out.first() {
+            state.emitted_replay.clone_from(replay);
         }
+        self.slots.insert(slot, state);
+        out
     }
 }

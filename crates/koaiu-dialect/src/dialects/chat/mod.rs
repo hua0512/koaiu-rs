@@ -1,5 +1,6 @@
 //! OpenAI Chat Completions wire types, IR codec/stream, and response helpers.
 
+pub(crate) mod calls;
 pub(crate) mod codec;
 mod response;
 pub(crate) mod stream;

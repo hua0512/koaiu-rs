@@ -13,14 +13,14 @@ use crate::{
         IrReasoningReplay, IrResponse, IrStopReason, IrTerminalError, IrUsage,
         joined_text::shift_range,
     },
-    tools::arguments::{INCOMPLETE, argument_text, is_unfinished},
+    tools::arguments::{INCOMPLETE, argument_text, wrap_input},
     translate::ResponseTranslator,
     usage::{self, Readings},
 };
 
 use super::{
-    chat_reasoning_text, chat_wire_annotation, merge_reasoning_details, non_empty_arguments,
-    normalize_chat_annotation, validate_buffered_details,
+    chat_reasoning_text, chat_wire_annotation, merge_reasoning_details, normalize_chat_annotation,
+    validate_buffered_details,
 };
 pub(crate) fn decode_response(mut resp: Value, reply: &ResponseTranslator) -> Result<IrResponse> {
     if reply
@@ -174,6 +174,8 @@ pub(crate) fn decode_response(mut resp: Value, reply: &ResponseTranslator) -> Re
 
         for (idx, call) in tool_calls.into_iter().enumerate() {
             if call.get("type").and_then(Value::as_str) == Some("custom") {
+                // The input has no visible end, so only the reply proves it.
+                let is_finished = !reason.stops_early();
                 let custom = call.get("custom").unwrap_or(&Value::Null);
                 let name = custom
                     .get("name")
@@ -192,9 +194,9 @@ pub(crate) fn decode_response(mut resp: Value, reply: &ResponseTranslator) -> Re
                         .unwrap_or_default()
                         .to_owned(),
                     name,
-                    arguments: json!({ "input": input }).to_string(),
+                    arguments: wrap_input(input, is_finished),
                     thought_signature: None,
-                    status: Some("completed".to_owned()),
+                    status: Some(if is_finished { "completed" } else { INCOMPLETE }.to_owned()),
                 }));
                 continue;
             }
@@ -205,11 +207,12 @@ pub(crate) fn decode_response(mut resp: Value, reply: &ResponseTranslator) -> Re
                 .unwrap_or_default();
             let arguments = argument_text(function.get("arguments"));
             let arguments = arguments.unwrap_or_default().into_owned();
-            let unfinished = reason.stops_early() && is_unfinished(&arguments);
+            let unfinished = reason.stops_early()
+                && response::is_cut_off(&reply.return_context, chat_name, &arguments);
             let arguments = if unfinished {
                 arguments
             } else {
-                non_empty_arguments(arguments)
+                response::whole_arguments(&reply.return_context, chat_name, arguments)
             };
             if !unfinished {
                 response::validate_arguments(&reply.return_context, chat_name, &arguments)?;
@@ -270,6 +273,8 @@ pub(crate) fn encode_response(ir: IrResponse, reply: &ResponseTranslator) -> Res
     let mut reasoning = String::new();
     let mut logprobs = Vec::new();
     let mut annotations = Vec::new();
+    // An unfinished call is no reason to run tools.
+    let has_whole_call = ir.outputs.iter().any(IrOutputItem::is_whole_call);
 
     for item in ir.outputs {
         match item {
@@ -368,10 +373,10 @@ pub(crate) fn encode_response(ir: IrResponse, reply: &ResponseTranslator) -> Res
         | IrStopReason::ToolUse
         | IrStopReason::PauseTurn
         | IrStopReason::Compaction => {
-            if tool_calls.is_empty() {
-                "stop"
-            } else {
+            if has_whole_call {
                 "tool_calls"
+            } else {
+                "stop"
             }
         }
     };

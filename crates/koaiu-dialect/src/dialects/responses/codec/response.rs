@@ -6,6 +6,7 @@ use crate::{
     Dialect, DialectError, Result,
     dialects::responses::{
         self, Item, KnownItem, MessageContent, is_server_side_custom_tool_call,
+        items::{ToolNames, is_call_finished},
         normalizer::{json_timestamp_u64, unix_timestamp},
         terminal::{is_statusless_request_error, responses_failure},
     },
@@ -14,12 +15,18 @@ use crate::{
         IrReasoningReplay, IrResponse, IrStopReason, IrTerminalError, IrUsage, IrWebSearchHit,
         TOOL_SEARCH_PROXY_NAME, restored_tool_output_item,
     },
-    tools::arguments::{INCOMPLETE, argument_text, is_unfinished},
+    tools::arguments::{INCOMPLETE, argument_text, wrap_input},
     translate::ResponseTranslator,
     usage::{self, CacheWriteTiers, Readings},
 };
 
-use super::{custom_arguments, string_extra, summary_text};
+use super::{string_extra, summary_text};
+
+/// The status of a call, which can be missing or say that it still runs.
+fn call_status(status: Option<&str>, arguments: Option<&str>, stops_early: bool) -> Option<String> {
+    let is_finished = is_call_finished(status, arguments, Some(stops_early)) != Some(false);
+    Some(if is_finished { "completed" } else { INCOMPLETE }.to_owned())
+}
 
 pub(crate) fn decode_response(
     value: Value,
@@ -45,8 +52,13 @@ pub(crate) fn decode_response(
         .map(str::to_owned);
 
     let stops_early = resp.status == INCOMPLETE || resp.status == "failed" || terminal.is_some();
+    let mut names = ToolNames::default();
+    let mut flat_name = |namespace: Option<&Value>, name: &str| {
+        let namespace = namespace.and_then(Value::as_str).unwrap_or_default();
+        let name = names.flat(namespace, name);
+        name.map_err(DialectError::UnexpectedShape)
+    };
     let mut outputs = Vec::new();
-    let mut has_tool_call = false;
     for item in resp.output {
         if projection.is_strict()
             && let Some(field) = item.unmapped_replay()
@@ -110,16 +122,14 @@ pub(crate) fn decode_response(
                 arguments,
                 extra,
             }) => {
-                has_tool_call = true;
                 let thought_signature =
                     projection.tool_signature(extra.get("thought_signature"))?;
-                let status = string_extra(&extra, "status").or_else(|| {
-                    (stops_early && is_unfinished(&arguments)).then(|| INCOMPLETE.to_owned())
-                });
+                let status = extra.get("status").and_then(Value::as_str);
+                let status = call_status(status, Some(&arguments), stops_early);
                 outputs.push(IrOutputItem::ToolCall(IrOutputToolCall {
                     item_id: string_extra(&extra, "id"),
                     call_id,
-                    name,
+                    name: flat_name(extra.get("namespace"), &name)?,
                     arguments,
                     thought_signature,
                     status,
@@ -164,48 +174,44 @@ pub(crate) fn decode_response(
                     if is_server_side_custom_tool_call(&raw) {
                         continue;
                     }
-                    has_tool_call = true;
                     let call_id = raw
                         .get("call_id")
                         .or_else(|| raw.get("id"))
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_owned();
-                    let name = raw
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned();
-                    let input = raw.get("input").and_then(Value::as_str).unwrap_or_default();
-                    let arguments = custom_arguments(&raw, input);
+                    let name = raw.get("name").and_then(Value::as_str);
+                    let name = flat_name(raw.get("namespace"), name.unwrap_or_default())?;
+                    let status = raw.get("status").and_then(Value::as_str);
+                    let status = call_status(status, None, stops_early);
+                    let input = raw.get("input").and_then(Value::as_str);
+                    let input = input.unwrap_or_default();
+                    let is_finished = status.as_deref() != Some(INCOMPLETE);
                     let thought_signature =
                         projection.tool_signature(raw.get("thought_signature"))?;
                     outputs.push(IrOutputItem::ToolCall(IrOutputToolCall {
                         item_id: raw.get("id").and_then(Value::as_str).map(str::to_owned),
                         call_id,
                         name,
-                        arguments,
+                        status,
+                        arguments: wrap_input(input, is_finished),
                         thought_signature,
-                        status: raw.get("status").and_then(Value::as_str).map(str::to_owned),
                     }));
                     continue;
                 }
                 // The known item requires a `call_id`, and arguments as text.
                 if raw_type == Some("function_call") {
-                    has_tool_call = true;
                     let text = |name: &str| raw.get(name).and_then(Value::as_str);
                     let arguments = argument_text(raw.get("arguments"));
                     let arguments = arguments.unwrap_or_default().into_owned();
-                    let status = text("status").map(str::to_owned).or_else(|| {
-                        (stops_early && is_unfinished(&arguments)).then(|| INCOMPLETE.to_owned())
-                    });
+                    let status = call_status(text("status"), Some(&arguments), stops_early);
                     outputs.push(IrOutputItem::ToolCall(IrOutputToolCall {
                         item_id: text("id").map(str::to_owned),
                         call_id: text("call_id")
                             .or(text("id"))
                             .unwrap_or_default()
                             .to_owned(),
-                        name: text("name").unwrap_or_default().to_owned(),
+                        name: flat_name(raw.get("namespace"), text("name").unwrap_or_default())?,
                         arguments,
                         thought_signature: projection
                             .tool_signature(raw.get("thought_signature"))?,
@@ -214,24 +220,23 @@ pub(crate) fn decode_response(
                     continue;
                 }
                 if raw_type == Some("tool_search_call") {
-                    has_tool_call = true;
                     let call_id = raw
                         .get("call_id")
                         .or_else(|| raw.get("id"))
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_owned();
-                    let arguments = raw
-                        .get("arguments")
-                        .and_then(|v| serde_json::to_string(v).ok())
-                        .unwrap_or_else(|| "{}".to_owned());
+                    let arguments = argument_text(raw.get("arguments"));
+                    let arguments = arguments.unwrap_or_default().into_owned();
+                    let status = raw.get("status").and_then(Value::as_str);
+                    let status = call_status(status, Some(&arguments), stops_early);
                     outputs.push(IrOutputItem::ToolCall(IrOutputToolCall {
                         item_id: raw.get("id").and_then(Value::as_str).map(str::to_owned),
                         call_id,
                         name: TOOL_SEARCH_PROXY_NAME.to_owned(),
                         arguments,
                         thought_signature: None,
-                        status: raw.get("status").and_then(Value::as_str).map(str::to_owned),
+                        status,
                     }));
                     continue;
                 }
@@ -294,7 +299,7 @@ pub(crate) fn decode_response(
         } else {
             IrStopReason::MaxTokens
         }
-    } else if has_tool_call {
+    } else if outputs.iter().any(IrOutputItem::is_whole_call) {
         IrStopReason::ToolUse
     } else {
         IrStopReason::EndTurn
@@ -486,7 +491,7 @@ pub(crate) fn encode_response(
                         &call.call_id,
                         call.arguments,
                         status_str,
-                    )
+                    )?
                 } else {
                     json!({
                         "type": "function_call",

@@ -340,7 +340,7 @@ impl ReplyFold {
             rest = suffix.len();
             call.arguments = complete;
         }
-        if call.arguments.trim().is_empty() {
+        if call.arguments.is_empty() {
             "{}".clone_into(&mut call.arguments);
         }
         self.budget.charge(rest)
@@ -407,7 +407,24 @@ fn annotate(parts: &mut Vec<IrOutputPart>, mut annotation: IrAnnotation) {
     }
 }
 
+impl IrOutputItem {
+    /// Whether this is a call that a client can run.
+    pub(crate) fn is_whole_call(&self) -> bool {
+        matches!(self, Self::ToolCall(call) if call.status.as_deref() != Some(INCOMPLETE))
+    }
+}
+
 impl IrResponse {
+    /// Leave out the calls that only their status shows to be unfinished.
+    /// Responses alone has this status, so elsewhere they would look complete.
+    /// Arguments that break off show it in any format.
+    pub(crate) fn omit_misleading_calls(&mut self) {
+        self.outputs.retain(|item| match item {
+            IrOutputItem::ToolCall(call) => item.is_whole_call() || is_unfinished(&call.arguments),
+            _ => true,
+        });
+    }
+
     /// The events a stream would have carried. Each item arrives at once,
     /// because the original timing is unknown.
     pub(crate) fn into_events(self) -> Vec<IrStreamEvent> {
@@ -440,7 +457,7 @@ impl IrResponse {
                 IrOutputItem::ToolCall(call) => {
                     let unfinished = call.status.as_deref() == Some(INCOMPLETE);
                     let mut delta = call.arguments;
-                    if delta.trim().is_empty() && !unfinished {
+                    if delta.is_empty() && !unfinished {
                         "{}".clone_into(&mut delta);
                     }
                     events.push(Event::ToolCallStart {

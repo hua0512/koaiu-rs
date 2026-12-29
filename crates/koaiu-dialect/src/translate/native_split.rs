@@ -6,7 +6,10 @@
 use serde_json::{Map, Value, json};
 
 use super::{ReplyError, ReplyLimit};
-use crate::{Dialect, DialectError, sse::serialize_sse_payload_into};
+use crate::{
+    Dialect, DialectError, dialects::responses::items::is_call_finished,
+    sse::serialize_sse_payload_into, tools::arguments::argument_text,
+};
 
 type Fields = Map<String, Value>;
 
@@ -232,11 +235,11 @@ fn split_responses(response: Fields, out: &mut SseOutput) -> Result<(), ReplyErr
     let opening = Value::Object(opening);
     events.send("response.created", json!({"response": &opening}))?;
     events.send("response.in_progress", json!({"response": opening}))?;
+    let is_partial = response.get("status").and_then(Value::as_str) == Some("incomplete");
     let items = response.get("output").and_then(Value::as_array);
     for (index, item) in items.into_iter().flatten().enumerate() {
-        split_item(index, item, &mut events)?;
+        split_item(index, item, is_partial, &mut events)?;
     }
-    let is_partial = response.get("status").and_then(Value::as_str) == Some("incomplete");
     let kind = if is_partial {
         "response.incomplete"
     } else {
@@ -248,11 +251,19 @@ fn split_responses(response: Fields, out: &mut SseOutput) -> Result<(), ReplyErr
 fn split_item(
     index: usize,
     item: &Value,
+    is_partial: bool,
     events: &mut ResponsesEvents<'_>,
 ) -> Result<(), ReplyError> {
     let item = item.as_object().ok_or(MALFORMED)?;
     let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
-    let is_unfinished = item.get("status").and_then(Value::as_str) == Some("incomplete");
+    let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
+    let status = item.get("status").and_then(Value::as_str);
+    let arguments = argument_text(item.get("arguments"));
+    let arguments = arguments.as_deref().filter(|_| kind == "function_call");
+    // Clients run a call as soon as its item is done, so an unfinished one has
+    // no done events and only its place in the last event.
+    let is_unfinished = kind.ends_with("_call")
+        && is_call_finished(status, arguments, Some(is_partial)) == Some(false);
     let mut opening = item.clone();
     if let Some(status) = opening.get_mut("status") {
         *status = "in_progress".into();
@@ -264,9 +275,9 @@ fn split_item(
     }
     // The finished item carries the replay state.
     opening.remove("encrypted_content");
-    let text = match item.get("type").and_then(Value::as_str) {
-        Some("function_call") => Some(("arguments", "response.function_call_arguments")),
-        Some("custom_tool_call") => Some(("input", "response.custom_tool_call_input")),
+    let text = match kind {
+        "function_call" => Some(("arguments", "response.function_call_arguments")),
+        "custom_tool_call" => Some(("input", "response.custom_tool_call_input")),
         _ => None,
     }
     .and_then(|(key, kind)| Some((key, kind, take_text(&mut opening, key)?)));
@@ -299,6 +310,9 @@ fn split_item(
             let place = json!({"item_id": id, "output_index": index, position: at});
             split_part(&place, part_event, part, events)?;
         }
+    }
+    if is_unfinished {
+        return Ok(());
     }
     events.send(
         "response.output_item.done",

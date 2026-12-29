@@ -16,7 +16,7 @@ use crate::{
     },
     sse::{SseEvent, serialize_sse_payload_into},
     tools::arguments::{
-        MAX_BUFFERED_READ_ARGUMENT_BYTES, NOT_AN_OBJECT, is_object,
+        MAX_BUFFERED_READ_ARGUMENT_BYTES, NOT_AN_OBJECT, is_object, is_unfinished,
         sanitize_buffered_read_arguments,
     },
     translate::MAX_SSE_EVENT_BYTES,
@@ -302,15 +302,15 @@ impl AnthropicStreamOut {
             } => self.open_tool_block(slot, call_id, name, thought_signature),
             IrStreamEvent::ToolCallIncomplete { slot } => {
                 let mut out = Vec::new();
-                // Without any arguments, `{}` would look like a finished call.
-                if self
-                    .blocks
-                    .get(&slot)
-                    .is_some_and(|open| !open.argument_buffer.is_empty())
-                {
+                // Whole arguments, or `{}` for none, would look like a finished call.
+                if self.blocks.get(&slot).is_some_and(|open| {
+                    !open.argument_buffer.is_empty() && is_unfinished(&open.argument_buffer)
+                }) {
                     out.extend(self.finalize_read_arguments(slot, None)?);
                 }
                 out.extend(self.close_block(slot));
+                // It is no reason for a client to run tools.
+                self.blocks.remove(&slot);
                 out
             }
             IrStreamEvent::ToolCallDone {

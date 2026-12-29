@@ -1,13 +1,15 @@
 //! The same reply must mean the same thing for every pair of text formats,
 //! whether it is streamed or whole and however its bytes are split.
 mod bridges;
+mod calls;
 mod citations;
+mod lifecycles;
 mod rounds;
 mod wire;
 
 use bytes::Bytes;
 use koaiu_dialect::{
-    Dialect, DialectError, DialectPair, FailureKind, ReplyError, SourceOutcome,
+    Dialect, DialectError, DialectPair, FailureKind, ReplyError, ResponseTranslator, SourceOutcome,
     translate::StreamOutcome,
 };
 use serde_json::{Value, json};
@@ -173,8 +175,8 @@ struct Run {
     error: Option<KindAndText>,
 }
 
-fn convert(pair: DialectPair, wire: &Bytes, width: usize) -> Run {
-    let mut chunks = handler(pair).chunks();
+fn convert(reply: ResponseTranslator, wire: &Bytes, width: usize) -> Run {
+    let mut chunks = reply.chunks();
     let mut out = Vec::new();
     let mut at = 0;
     let end = loop {
@@ -202,9 +204,18 @@ fn convert(pair: DialectPair, wire: &Bytes, width: usize) -> Run {
 /// Convert in pieces of every width. The bytes, the outcome and the error
 /// must not depend on where the transport splits the stream.
 fn convert_all_widths(pair: DialectPair, wire: &Bytes, context: &str) -> Run {
-    let whole = convert(pair, wire, usize::MAX);
+    convert_each_width(|| handler(pair), wire, context)
+}
+
+fn convert_each_width(
+    handler: impl Fn() -> ResponseTranslator,
+    wire: &Bytes,
+    context: &str,
+) -> Run {
+    let whole = convert(handler(), wire, usize::MAX);
     for width in [1, 7, 64] {
-        assert_eq!(convert(pair, wire, width), whole, "width {width} {context}");
+        let split = convert(handler(), wire, width);
+        assert_eq!(split, whole, "width {width} {context}");
     }
     whole
 }

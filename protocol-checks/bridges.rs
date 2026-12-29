@@ -44,7 +44,16 @@ impl End {
 }
 
 fn collect(pair: DialectPair, wire: &Bytes, width: usize, limits: CollectLimits) -> End {
-    let mut reply = handler(pair).collect(limits);
+    collect_with(handler(pair), wire, width, limits)
+}
+
+fn collect_with(
+    reply: ResponseTranslator,
+    wire: &Bytes,
+    width: usize,
+    limits: CollectLimits,
+) -> End {
+    let mut reply = reply.collect(limits);
     let mut at = 0;
     while at < wire.len() {
         let end = at.saturating_add(width).min(wire.len());
@@ -59,6 +68,18 @@ fn collect(pair: DialectPair, wire: &Bytes, width: usize, limits: CollectLimits)
 /// The whole reply that a complete stream forms.
 pub fn collect_ample(pair: DialectPair, wire: &Bytes) -> Value {
     collect_all_widths(pair, wire, AMPLE, "a complete stream").reply("a complete stream")
+}
+
+/// The whole reply for a request that has its own tools, if there is one.
+pub fn collect_each_width(handler: impl Fn() -> ResponseTranslator, wire: &Bytes) -> Option<Value> {
+    let whole = collect_with(handler(), wire, usize::MAX, AMPLE);
+    for width in [1, 7, 64] {
+        assert_eq!(collect_with(handler(), wire, width, AMPLE), whole);
+    }
+    match whole {
+        End::Reply(body) => Some(body),
+        _ => None,
+    }
 }
 
 /// Collect in pieces of every width, with one result.
@@ -363,7 +384,7 @@ fn a_search_does_not_invent_counts() {
         let out = collect(pair, &wire, 7, AMPLE).reply("search");
         assert!(out["usage"].is_null(), "{client:?} {out}");
         if client != MESSAGES {
-            let run = convert(pair, &wire, usize::MAX);
+            let run = convert(handler(pair), &wire, usize::MAX);
             assert!(!run.out.contains("_tokens"), "{client:?} {}", run.out);
         }
     }

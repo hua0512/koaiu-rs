@@ -22,8 +22,8 @@ use crate::Dialect;
 
 pub(crate) use return_context::{
     ARGUMENT_WRAPPER_PROPERTY, CUSTOM_TOOL_INPUT_SCHEMA, TOOL_SEARCH_PROXY_NAME,
-    TOOL_SEARCH_PROXY_SCHEMA, extract_custom_tool_call_input, flatten_namespace_tool_name,
-    restored_tool_output_item, sanitize_anthropic_tool_id, sanitize_chat_tool_id,
+    TOOL_SEARCH_PROXY_SCHEMA, flatten_namespace_tool_name, restored_tool_output_item,
+    sanitize_anthropic_tool_id, sanitize_chat_tool_id,
 };
 pub(crate) use return_context::{CallIds, RestoredResponsesTool, ReturnContext};
 

@@ -518,7 +518,7 @@ impl ChatStreamOut {
             IrStopReason::ContentFilter => "content_filter",
             IrStopReason::MaxTokens => "length",
             IrStopReason::ToolUse => "tool_calls",
-            _ if self.next_tool_index > 0 => "tool_calls",
+            _ if !self.tools.is_empty() => "tool_calls",
             _ => "stop",
         };
         self.terminal_sent = true;

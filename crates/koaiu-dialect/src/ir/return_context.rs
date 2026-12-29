@@ -11,7 +11,10 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{IrInputItem, tool_history::history_call_ids};
-use crate::error::{DialectError, Result};
+use crate::{
+    error::{DialectError, Result},
+    tools::arguments::{INCOMPLETE, read_input},
+};
 
 pub(crate) const CUSTOM_TOOL_INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"input":{"type":"string","description":"The raw input for this tool, passed through verbatim."}},"required":["input"]}"#;
 pub(crate) const TOOL_SEARCH_PROXY_NAME: &str = "tool_search";
@@ -543,7 +546,8 @@ pub(crate) fn flatten_namespace_tool_name(namespace: &str, name: &str) -> String
     format!("{prefix}{suffix}")
 }
 
-#[must_use]
+/// The call as an item of the client. The status also says how to read the
+/// input of a free-form tool.
 pub(crate) fn restored_tool_output_item(
     bridge: &ReturnContext,
     fallback_name: &str,
@@ -551,14 +555,14 @@ pub(crate) fn restored_tool_output_item(
     call_id: &str,
     arguments: String,
     status: &str,
-) -> Value {
-    match bridge.restored_tool(fallback_name) {
+) -> Result<Value> {
+    Ok(match bridge.restored_tool(fallback_name) {
         Some(RestoredResponsesTool::Custom { name }) => json!({
             "type": "custom_tool_call",
             "id": retyped_tool_call_item_id(&item_id, "custom_tool_call"),
             "call_id": call_id,
             "name": name,
-            "input": extract_custom_tool_call_input(&arguments),
+            "input": read_input(&arguments, status != INCOMPLETE)?,
             "status": status,
         }),
         Some(RestoredResponsesTool::ToolSearch) => json!({
@@ -591,7 +595,7 @@ pub(crate) fn restored_tool_output_item(
             "arguments": arguments,
             "status": status,
         }),
-    }
+    })
 }
 
 fn retyped_tool_call_item_id(id: &str, item_type: &str) -> String {
@@ -610,23 +614,6 @@ fn retyped_tool_call_item_id(id: &str, item_type: &str) -> String {
         }
     }
     id.to_owned()
-}
-
-#[must_use]
-pub(crate) fn extract_custom_tool_call_input(arguments: &str) -> String {
-    let trimmed = arguments.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    serde_json::from_str::<Value>(trimmed)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("input")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| trimmed.to_owned())
 }
 
 #[must_use]

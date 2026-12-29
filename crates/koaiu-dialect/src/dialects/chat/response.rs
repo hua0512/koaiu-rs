@@ -3,6 +3,7 @@ use serde_json::{Map, Value, json};
 use crate::{
     DialectError, Result,
     ir::{IrStopReason, IrUsage, RestoredResponsesTool, ReturnContext},
+    tools::arguments::{is_unfinished, read_input},
     usage::{Counter, Readings},
 };
 
@@ -39,18 +40,52 @@ pub(super) fn validate_arguments(
     name: &str,
     arguments: &str,
 ) -> Result<()> {
-    if !arguments.trim().is_empty()
-        && !matches!(
-            context.restored_tool(name),
-            Some(RestoredResponsesTool::Custom { .. } | RestoredResponsesTool::ToolSearch)
-        )
-        && serde_json::from_str::<Value>(arguments).is_err()
-    {
-        return Err(DialectError::UnexpectedShape(
-            "tool call arguments are invalid JSON",
-        ));
+    if is_free_form(context, name) {
+        return read_input(arguments, true).map(drop);
     }
-    Ok(())
+    let arguments = arguments.trim();
+    if arguments.is_empty() {
+        return Ok(());
+    }
+    let Err(error) = serde_json::from_str::<Value>(arguments) else {
+        return Ok(());
+    };
+    // A model can write free text where this tool expects an object. An
+    // object that breaks off is not such a text.
+    let tool = context.restored_tool(name);
+    if matches!(tool, Some(RestoredResponsesTool::ToolSearch))
+        && !(arguments.starts_with('{') && error.is_eof())
+    {
+        return Ok(());
+    }
+    Err(DialectError::UnexpectedShape(
+        "tool call arguments are invalid JSON",
+    ))
+}
+
+/// Whether a reply that stopped early did not get to the end of a function
+/// call. The input of a free-form tool must be readable for that.
+pub(super) fn is_cut_off(context: &ReturnContext, name: &str, arguments: &str) -> bool {
+    is_unfinished(arguments) || is_free_form(context, name) && read_input(arguments, true).is_err()
+}
+
+/// The arguments of a call that has all of them. A function always gets an
+/// object, and a free-form tool exactly the text that arrived.
+pub(super) fn whole_arguments(
+    context: &ReturnContext,
+    name: &str,
+    mut arguments: String,
+) -> String {
+    if arguments.trim().is_empty() && !is_free_form(context, name) {
+        // A stream may have sent the blanks already, so the object follows them.
+        arguments.push_str("{}");
+    }
+    arguments
+}
+
+fn is_free_form(context: &ReturnContext, name: &str) -> bool {
+    let tool = context.restored_tool(name);
+    matches!(tool, Some(RestoredResponsesTool::Custom { .. }))
 }
 
 /// The counts of a Chat reply for a conversion, which has no image counts.

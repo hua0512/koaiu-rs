@@ -99,7 +99,7 @@ pub(in crate::dialects::chat) fn chat_reasoning_text(value: &Value) -> &str {
         .unwrap_or_default()
 }
 
-pub(in crate::dialects::chat) fn non_empty_arguments(arguments: String) -> String {
+fn non_empty_arguments(arguments: String) -> String {
     if arguments.trim().is_empty() {
         "{}".to_owned()
     } else {

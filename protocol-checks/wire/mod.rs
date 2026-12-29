@@ -707,6 +707,11 @@ pub fn read_whole(dialect: Dialect, body: &Value) -> Reply {
                             &arguments,
                         ));
                     }
+                    "custom_tool_call" => parts.push(call(
+                        &str_of(&item["call_id"]),
+                        &str_of(&item["name"]),
+                        &str_of(&item["input"]),
+                    )),
                     other => panic!("unexpected item {other}"),
                 }
             }
@@ -933,8 +938,56 @@ fn read_chat_stream(events: &[Value]) -> Reply {
     failed()
 }
 
+/// An output item of a stream, with what its deltas brought.
+struct StreamedItem {
+    value: Value,
+    sent: String,
+    /// The event that ends the arguments of a call has arrived.
+    has_ended: bool,
+    is_done: bool,
+}
+
+impl StreamedItem {
+    /// Check the last copy of the item against its events. A client can run a
+    /// call as soon as it is done, so only a finished one ever is. A call that
+    /// broke off is only in the last event, with the text of its deltas.
+    fn assert_last(&self, last: &Value, is_done: bool) {
+        for key in ["type", "id", "call_id", "name", "namespace"] {
+            assert_eq!(self.value[key], last[key], "{key}");
+        }
+        let content = match last["type"].as_str().unwrap() {
+            "function_call" => &last["arguments"],
+            "custom_tool_call" => &last["input"],
+            "message" => &last["content"][0]["text"],
+            _ => &last["summary"][0]["text"],
+        };
+        assert_eq!(self.sent, content.as_str().unwrap_or_default(), "{last}");
+        let is_call = last.get("call_id").is_some();
+        assert!(is_call || is_done, "an open item: {last}");
+        if is_call {
+            let status = if is_done { "completed" } else { "incomplete" };
+            assert_eq!(last["status"], status, "{last}");
+            assert_eq!(self.has_ended, is_done, "{last}");
+        }
+    }
+}
+
+/// The last event repeats the items in the order of their indices.
+fn assert_output(items: &[StreamedItem], response: &Value) {
+    let output = response["output"].as_array().unwrap();
+    assert_eq!(items.len(), output.len(), "{response}");
+    for (item, last) in items.iter().zip(output) {
+        if item.is_done {
+            assert_eq!(item.value, *last);
+        } else {
+            assert_ne!(response["status"], "completed", "an open item: {last}");
+            item.assert_last(last, false);
+        }
+    }
+}
+
 fn read_responses_stream(events: &[Value]) -> Reply {
-    let mut items: Vec<(Value, String, bool)> = Vec::new();
+    let mut items: Vec<StreamedItem> = Vec::new();
     for (at, event) in events.iter().enumerate() {
         let kind = event["type"].as_str().unwrap();
         if at == 0 && kind != "error" {
@@ -946,43 +999,79 @@ fn read_responses_stream(events: &[Value]) -> Reply {
         let index = event["output_index"]
             .as_u64()
             .map(|i| usize::try_from(i).unwrap());
+        // Deltas and the end of arguments always name their item. Other
+        // events can.
+        let must_name_item = matches!(
+            kind,
+            "response.output_text.delta"
+                | "response.reasoning_summary_text.delta"
+                | "response.function_call_arguments.delta"
+                | "response.function_call_arguments.done"
+                | "response.custom_tool_call_input.delta"
+                | "response.custom_tool_call_input.done"
+        );
+        if must_name_item || event.get("item_id").is_some() {
+            let item = &items[index.unwrap()];
+            assert!(!item.is_done, "no event after the item ends");
+            assert!(event["item_id"].is_string(), "{event}");
+            assert_eq!(item.value["id"], event["item_id"], "{event}");
+        }
         match kind {
             "response.output_item.added" => {
                 assert_eq!(index, Some(items.len()), "items open in order");
-                items.push((event["item"].clone(), String::new(), false));
+                items.push(StreamedItem {
+                    value: event["item"].clone(),
+                    sent: String::new(),
+                    has_ended: false,
+                    is_done: false,
+                });
             }
             "response.output_item.done" => {
-                let (item, sent, done) = &mut items[index.unwrap()];
-                assert!(!*done, "an item ends once");
-                assert_eq!(item["id"], event["item"]["id"]);
-                *done = true;
-                *item = event["item"].clone();
-                let content = match item["type"].as_str().unwrap() {
-                    "function_call" => str_of(&item["arguments"]),
-                    "message" => str_of(&item["content"][0]["text"]),
-                    _ => item["summary"][0]["text"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .into(),
-                };
-                assert_eq!(*sent, content, "deltas add up to the item");
+                let item = &mut items[index.unwrap()];
+                let value = &event["item"];
+                assert!(!item.is_done, "an item ends once");
+                item.assert_last(value, true);
+                item.is_done = true;
+                item.value = value.clone();
             }
             "response.output_text.delta"
             | "response.reasoning_summary_text.delta"
-            | "response.function_call_arguments.delta" => {
-                let (item, sent, done) = &mut items[index.unwrap()];
-                assert!(!*done, "no delta after the item ends");
-                assert_eq!(item["id"], event["item_id"]);
-                sent.push_str(event["delta"].as_str().unwrap());
+            | "response.function_call_arguments.delta"
+            | "response.custom_tool_call_input.delta" => {
+                let item = &mut items[index.unwrap()];
+                assert!(!item.has_ended, "no delta after the arguments end");
+                item.sent.push_str(event["delta"].as_str().unwrap());
             }
-            "response.failed" | "error" => return failed(),
+            "response.output_text.done" | "response.reasoning_summary_text.done" => {
+                assert_eq!(event["text"], items[index.unwrap()].sent);
+            }
+            "response.function_call_arguments.done" | "response.custom_tool_call_input.done" => {
+                let item = &mut items[index.unwrap()];
+                assert!(!item.has_ended, "arguments end once");
+                item.has_ended = true;
+                let is_custom = item.value["type"] == "custom_tool_call";
+                let field = if is_custom { "input" } else { "arguments" };
+                assert_eq!(event[field], item.sent, "deltas add up to the arguments");
+                for key in ["call_id", "name"] {
+                    if let Some(value) = event.get(key) {
+                        assert_eq!(item.value[key], *value, "{event}");
+                    }
+                }
+            }
+            "response.failed" => {
+                assert_eq!(at + 1, events.len(), "output after the terminal");
+                let response = &event["response"];
+                if response.get("output").is_some() {
+                    assert_output(&items, response);
+                }
+                return failed();
+            }
+            "error" => return failed(),
             "response.completed" | "response.incomplete" => {
                 assert_eq!(at + 1, events.len(), "output after the terminal");
                 let response = &event["response"];
                 assert_eq!(kind, format!("response.{}", str_of(&response["status"])));
-                assert!(items.iter().all(|(_, _, done)| *done), "an open item");
-                let output: Vec<_> = items.into_iter().map(|(item, ..)| item).collect();
-                assert_eq!(response["output"], Value::from(output));
+                assert_output(&items, response);
                 return read_whole(RESPONSES, response);
             }
             _ => {}

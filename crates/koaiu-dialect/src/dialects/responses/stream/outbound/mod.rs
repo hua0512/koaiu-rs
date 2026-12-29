@@ -10,8 +10,7 @@ use crate::{
     DialectError, Result,
     dialects::responses::codec::web_search_item,
     ir::{
-        IrCallSignature, IrReasoningReplay, IrUsage, RestoredResponsesTool, ReturnContext,
-        restored_tool_output_item,
+        IrCallSignature, IrReasoningReplay, IrUsage, ReturnContext, restored_tool_output_item,
         stream::{IrStreamEvent, OutboundSseFrame},
     },
     sse::{SseEvent, serialize_sse_payload_into},
@@ -46,10 +45,14 @@ enum OpenResponsesSlot {
         item_id: String,
         call_id: String,
         name: String,
-        restored: RestoredResponsesTool,
+        /// The arguments of a function are sent as they arrive.
+        is_function: bool,
         thought_signature: Option<String>,
         arguments: String,
-        deltas_emitted: bool,
+        /// Bytes of the arguments that were sent.
+        sent: usize,
+        /// The upstream showed that the arguments are complete.
+        is_whole: bool,
     },
 }
 
@@ -60,6 +63,17 @@ impl OpenResponsesSlot {
             | Self::Reasoning { output_index, .. }
             | Self::ToolCall { output_index, .. } => *output_index,
         }
+    }
+
+    /// Whether this is a call that nothing showed to be complete.
+    fn is_cut_off(&self) -> bool {
+        matches!(
+            self,
+            Self::ToolCall {
+                is_whole: false,
+                ..
+            }
+        )
     }
 }
 
@@ -292,7 +306,7 @@ impl ResponsesStreamOut {
                     frame.write_to(out);
                 }
                 self.write_text_delta_into(slot, &text, None, out);
-                for frame in self.on_text_done(slot, Some(text), true) {
+                for frame in self.on_text_done(slot, Some(text), true)? {
                     frame.write_to(out);
                 }
                 Ok(())
@@ -429,22 +443,19 @@ impl ResponsesStreamOut {
                 let Some(OpenResponsesSlot::ToolCall {
                     output_index,
                     item_id,
-                    restored,
+                    is_function,
                     arguments,
-                    deltas_emitted,
+                    sent,
                     ..
                 }) = self.open_slots.get_mut(&slot)
                 else {
                     return Ok(());
                 };
                 arguments.push_str(&delta);
-                if matches!(
-                    restored,
-                    RestoredResponsesTool::Custom { .. } | RestoredResponsesTool::ToolSearch
-                ) {
+                if !*is_function {
                     return Ok(());
                 }
-                *deltas_emitted = true;
+                *sent = arguments.len();
                 let sequence_number = *seq;
                 *seq = seq.saturating_add(1);
                 serialize_sse_payload_into(
@@ -533,7 +544,7 @@ impl ResponsesStreamOut {
                 {
                     self.charge_bytes(text.len())?;
                 }
-                self.on_text_done(slot, final_text, close_item)
+                self.on_text_done(slot, final_text, close_item)?
             }
             IrStreamEvent::ReasoningStart { slot, replay } => {
                 self.check_slot_cap(slot)?;
@@ -555,7 +566,7 @@ impl ResponsesStreamOut {
                 {
                     self.charge_bytes(text.len())?;
                 }
-                self.on_reasoning_done(slot, final_text, replay, close_item)
+                self.on_reasoning_done(slot, final_text, replay, close_item)?
             }
             IrStreamEvent::ToolCallStart {
                 slot,
@@ -564,9 +575,11 @@ impl ResponsesStreamOut {
                 thought_signature,
             } => {
                 self.check_slot_cap(slot)?;
-                self.on_tool_start(slot, call_id, name, thought_signature)
+                self.on_tool_start(slot, call_id, name, thought_signature)?
             }
-            IrStreamEvent::ToolCallIncomplete { slot } => self.close_slot_with_status(slot, true),
+            IrStreamEvent::ToolCallIncomplete { slot } => {
+                self.close_slot_with_status(slot, true)?
+            }
             IrStreamEvent::ToolCallDone {
                 slot,
                 final_arguments,
@@ -578,7 +591,7 @@ impl ResponsesStreamOut {
                 {
                     self.charge_bytes(args.len().saturating_sub(arguments.len()))?;
                 }
-                self.on_tool_done(slot, final_arguments, close_item)
+                self.on_tool_done(slot, final_arguments, close_item)?
             }
             IrStreamEvent::WebSearch {
                 slot,
@@ -632,13 +645,13 @@ impl ResponsesStreamOut {
                 self.usage = Some(usage);
                 Vec::new()
             }
-            IrStreamEvent::Finish { reason } => self.on_finish(reason),
+            IrStreamEvent::Finish { reason } => self.on_finish(reason)?,
             IrStreamEvent::Failed {
                 code,
                 message,
                 raw_error,
                 ..
-            } => self.on_failed(code, message, raw_error),
+            } => self.on_failed(code, message, raw_error)?,
         })
     }
 
@@ -860,7 +873,7 @@ impl ResponsesStreamOut {
         slot: usize,
         final_text: Option<String>,
         close_item: bool,
-    ) -> Vec<OutboundSseFrame> {
+    ) -> Result<Vec<OutboundSseFrame>> {
         if let Some(final_text) = final_text
             && let Some(OpenResponsesSlot::Message { text, .. }) = self.open_slots.get_mut(&slot)
             && text.is_empty()
@@ -869,7 +882,7 @@ impl ResponsesStreamOut {
             *text = final_text;
         }
         if !close_item {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         self.close_slot(slot)
     }
@@ -975,7 +988,7 @@ impl ResponsesStreamOut {
         final_text: Option<String>,
         replay: Option<IrReasoningReplay>,
         close_item: bool,
-    ) -> Vec<OutboundSseFrame> {
+    ) -> Result<Vec<OutboundSseFrame>> {
         if let Some(OpenResponsesSlot::Reasoning {
             summary,
             replay: stored_replay,
@@ -992,10 +1005,10 @@ impl ResponsesStreamOut {
                 *stored_replay = replay;
             }
         } else if let Some(replay) = replay {
-            return self.on_reasoning_replay(slot, replay);
+            return Ok(self.on_reasoning_replay(slot, replay));
         }
         if !close_item {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         self.close_slot(slot)
     }
@@ -1006,17 +1019,9 @@ impl ResponsesStreamOut {
         call_id: String,
         name: String,
         thought_signature: Option<IrCallSignature>,
-    ) -> Vec<OutboundSseFrame> {
+    ) -> Result<Vec<OutboundSseFrame>> {
         let mut out = self.ensure_created();
         let output_index = self.alloc_output_index();
-        let restored = self
-            .return_context
-            .restored_tool(&name)
-            .cloned()
-            .unwrap_or_else(|| RestoredResponsesTool::Function {
-                name: name.clone(),
-                namespace: None,
-            });
         let encoded_sig = match thought_signature {
             Some(IrCallSignature::Gemini(sig)) if !sig.is_empty() => {
                 Some(crate::reasoning::encode_gemini_signature(&sig))
@@ -1030,7 +1035,7 @@ impl ResponsesStreamOut {
             &call_id,
             String::new(),
             "in_progress",
-        );
+        )?;
         let item_id = added
             .get("id")
             .and_then(Value::as_str)
@@ -1046,10 +1051,11 @@ impl ResponsesStreamOut {
                 item_id,
                 call_id,
                 name,
-                restored,
+                is_function: added["type"] == "function_call",
                 thought_signature: encoded_sig,
                 arguments: String::new(),
-                deltas_emitted: false,
+                sent: 0,
+                is_whole: false,
             },
         );
         out.push(self.event(
@@ -1060,7 +1066,7 @@ impl ResponsesStreamOut {
                 "item": added,
             }),
         ));
-        out
+        Ok(out)
     }
 
     fn on_tool_done(
@@ -1068,15 +1074,20 @@ impl ResponsesStreamOut {
         slot: usize,
         final_arguments: Option<String>,
         close_item: bool,
-    ) -> Vec<OutboundSseFrame> {
-        if let Some(args) = final_arguments
-            && let Some(OpenResponsesSlot::ToolCall { arguments, .. }) =
-                self.open_slots.get_mut(&slot)
+    ) -> Result<Vec<OutboundSseFrame>> {
+        if let Some(OpenResponsesSlot::ToolCall {
+            arguments,
+            is_whole,
+            ..
+        }) = self.open_slots.get_mut(&slot)
         {
-            *arguments = args;
+            *is_whole = true;
+            if let Some(args) = final_arguments {
+                *arguments = args;
+            }
         }
         if !close_item {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         self.close_slot(slot)
     }
