@@ -501,6 +501,17 @@ impl ReturnContext {
         serde_json::to_string(original).map_err(|_| DialectError::Serialize)
     }
 
+    /// The arguments that arrived of an unfinished call. The client does not
+    /// know the wrapper, so one that breaks off has nothing to show.
+    pub(crate) fn unfinished_arguments(&self, fallback_name: &str, json: &str) -> String {
+        if !self.wraps_arguments(fallback_name) {
+            return json.to_owned();
+        }
+        let envelope = serde_json::from_str(json).unwrap_or_default();
+        self.unwrap_arguments(fallback_name, &envelope)
+            .unwrap_or_default()
+    }
+
     pub(crate) fn insert_responses_tool(
         &mut self,
         fallback_name: String,

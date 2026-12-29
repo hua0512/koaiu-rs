@@ -2,7 +2,8 @@
 //!
 //! Feed transport chunks to [SseDecoder] in order. The decoder does not
 //! reconnect or replay events. Split UTF-8 is reassembled before parsing.
-//! [SseDecoder::take_remainder] returns any unfinished tail at EOF.
+//! A blank line ends a frame. It and the line before it can each end with LF or
+//! CRLF. [SseDecoder::take_remainder] returns any unfinished tail at EOF.
 //!
 //! An SSE "event" here is the named-event form Anthropic and OpenAI
 //! both use on their streaming endpoints:
@@ -27,6 +28,9 @@ use crate::translate::MAX_SSE_EVENT_BYTES;
 
 const MAX_JSON_DOCUMENTS_PER_FRAME: usize = 16;
 const IDLE_BUFFER_SHRINK_THRESHOLD: usize = 64 * 1024;
+/// The most that a read can end with of the bytes before a frame's last one:
+/// the LF of its last line and the CR of its blank line.
+const SPLIT_BLANK_LINE: usize = 2;
 
 /// A parsed SSE event: its `event:` name (if present) and `data:` JSON.
 #[derive(Clone, PartialEq)]
@@ -263,7 +267,7 @@ impl SseDecoder {
             let mut used = 0;
             while used < chunk.len() && (used == 0 || *additional > 0) {
                 let next = &chunk[used..];
-                let Some((_, end)) = event_boundary(&next[..next.len().min(self.max_frame_bytes)])
+                let Some(end) = event_boundary(&next[..next.len().min(self.max_frame_bytes)])
                 else {
                     break;
                 };
@@ -393,12 +397,13 @@ impl SseDecoder {
         }
     }
 
+    /// The last bytes of an oversized frame can start the blank line that ends it.
     fn retain_boundary_prefix(&mut self, segment: &[u8]) {
-        let keep = 3usize.saturating_sub(segment.len());
+        let keep = SPLIT_BLANK_LINE.saturating_sub(segment.len());
         let from = self.buffer.len().saturating_sub(keep);
         self.buffer.drain(..from);
         self.buffer
-            .extend_from_slice(&segment[segment.len().saturating_sub(3)..]);
+            .extend_from_slice(&segment[segment.len().saturating_sub(SPLIT_BLANK_LINE)..]);
         if self.buffer.capacity() > IDLE_BUFFER_SHRINK_THRESHOLD {
             let mut shrunk = Vec::with_capacity(self.buffer.len());
             shrunk.extend_from_slice(&self.buffer);
@@ -407,45 +412,34 @@ impl SseDecoder {
     }
 }
 
-/// End offset in the new chunk, including a delimiter split across reads.
+/// End offset in the new chunk, including a blank line split across reads.
 fn boundary_after(buffered: &[u8], chunk: &[u8]) -> Option<usize> {
-    // Both supported delimiters consist entirely of CR and LF. Assemble
-    // the split window only when a delimiter could cross this join.
-    if matches!(buffered.last(), Some(b'\r' | b'\n'))
-        && matches!(chunk.first(), Some(b'\r' | b'\n'))
-    {
-        let prefix = &buffered[buffered.len().saturating_sub(3)..];
-        let suffix = &chunk[..chunk.len().min(3)];
-        let mut cross = [0; 6];
-        cross[..prefix.len()].copy_from_slice(prefix);
-        let len = prefix.len() + suffix.len();
-        cross[prefix.len()..len].copy_from_slice(suffix);
-        if let Some((start, end)) = event_boundary(&cross[..len])
-            && start < prefix.len()
-            && end > prefix.len()
-        {
-            return Some(end - prefix.len());
-        }
-    }
-    event_boundary(chunk).map(|(_, end)| end)
+    let split = if buffered.ends_with(b"\n") {
+        blank_line(chunk)
+    } else if buffered.ends_with(b"\n\r") {
+        chunk.starts_with(b"\n").then_some(1)
+    } else {
+        None
+    };
+    split.or_else(|| event_boundary(chunk))
 }
 
-pub(crate) fn event_boundary(buf: &[u8]) -> Option<(usize, usize)> {
-    if buf.len() < 2 {
-        return None;
+/// The end of the first line that has a blank one after it, and of that one.
+/// Each of the two can end with LF or CRLF.
+fn event_boundary(buf: &[u8]) -> Option<usize> {
+    memchr::memchr_iter(b'\n', buf).find_map(|newline| {
+        let next = newline + 1;
+        blank_line(&buf[next..]).map(|len| next + len)
+    })
+}
+
+/// The length of a blank line at the start of the next line.
+fn blank_line(next: &[u8]) -> Option<usize> {
+    match next {
+        [b'\n', ..] => Some(1),
+        [b'\r', b'\n', ..] => Some(2),
+        _ => None,
     }
-    for newline in memchr::memchr_iter(b'\n', buf) {
-        if buf.get(newline + 1) == Some(&b'\n') {
-            return Some((newline, newline + 2));
-        }
-        if newline > 0
-            && buf[newline - 1] == b'\r'
-            && buf.get(newline + 1..newline + 3) == Some(b"\r\n")
-        {
-            return Some((newline - 1, newline + 3));
-        }
-    }
-    None
 }
 
 struct ParsedSseFields<'a> {

@@ -637,6 +637,7 @@ impl GeminiStreamIn {
                     slot: open.slot,
                     final_text: None,
                     close_item: true,
+                    is_unfinished: false,
                 });
             }
             OpenGeminiKind::Reasoning => {

@@ -563,11 +563,22 @@ fn a_search_that_is_cut_off_is_a_partial_stop() {
         let run = convert_all_widths(pair, &wire, "an unfinished query");
         assert!(run.error.is_none() && run.outcome.succeeded());
     }
-    // The client does not run a search, so a whole one stays in the reply.
-    for (query, blocks) in [(cut, 0), (r#"{"query":"rain"}"#, 1)] {
+    // Even with a whole query it is not one of the complete blocks.
+    for query in [cut, r#"{"query":"rain"}"#] {
         let wire = events("end_turn", query, true);
         let kept = collect(native(MESSAGES), &wire);
-        assert_eq!(kept["content"].as_array().unwrap().len(), blocks, "{kept}");
+        assert_eq!(kept["content"], json!([]), "{kept}");
+        let block = &kept["incomplete_content"][0];
+        assert_eq!(block["type"], "server_tool_use", "{kept}");
+        assert_eq!(block["partial_json"], query, "{kept}");
+        // The stream made from it means the same as the first one.
+        let body = kept.to_string();
+        let again = handler(native(MESSAGES)).sse_from_json(body.as_bytes(), 1 << 20);
+        let again = again.unwrap();
+        for pair in clients_of(MESSAGES) {
+            let [first, again] = [&wire, &again].map(|wire| bridges::collect_ample(pair, wire));
+            assert_eq!(first, again, "{pair:?}");
+        }
     }
 }
 

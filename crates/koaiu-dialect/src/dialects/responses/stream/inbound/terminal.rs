@@ -153,6 +153,7 @@ impl ResponsesStreamIn {
                     slot,
                     final_text: None,
                     close_item: true,
+                    is_unfinished: false,
                 });
             }
             ResponsesSlotKind::Reasoning => {
@@ -427,6 +428,7 @@ impl ResponsesStreamIn {
                         slot,
                         final_text: None,
                         close_item: true,
+                        is_unfinished: false,
                     }),
                     ResponsesSlotKind::Reasoning => out.push(IrStreamEvent::ReasoningDone {
                         slot,

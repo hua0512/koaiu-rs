@@ -40,6 +40,10 @@ pub(crate) fn decode_response(mut value: Value, reply: &ResponseTranslator) -> R
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
+    let partial = value
+        .as_object_mut()
+        .map(anthropic::partial::partial_blocks);
+    let partial = partial.transpose()?.unwrap_or_default();
     let mut resp: anthropic::Response = serde_json::from_value(value)
         .map_err(|_| DialectError::UnexpectedShape("anthropic response"))?;
     anthropic::types::check_tool_blocks(&mut resp.content)?;
@@ -55,7 +59,7 @@ pub(crate) fn decode_response(mut value: Value, reply: &ResponseTranslator) -> R
         failed: search.failed,
         rendered_text: None,
     };
-    for block in resp.content {
+    for block in resp.content.into_iter().chain(partial) {
         match block {
             ContentBlock::Known(KnownBlock::Text { text, extra }) => {
                 let annotations = extra
@@ -74,6 +78,7 @@ pub(crate) fn decode_response(mut value: Value, reply: &ResponseTranslator) -> R
                         annotations,
                         logprobs: None,
                     }],
+                    is_unfinished: says_unfinished(&extra),
                 });
             }
             ContentBlock::Known(KnownBlock::Thinking {
@@ -117,12 +122,12 @@ pub(crate) fn decode_response(mut value: Value, reply: &ResponseTranslator) -> R
                 let is_marked = says_unfinished(&extra);
                 let is_empty = input.as_object().is_some_and(Map::is_empty);
                 let is_unfinished = is_marked || stop_reason.stops_early() && is_empty;
-                let arguments = if is_unfinished && is_empty {
-                    String::new()
-                } else {
-                    let arguments = reply.return_context.unwrap_arguments(&name, &input);
-                    // A wrapper that breaks off has no arguments to show.
-                    arguments.or_else(|error| is_marked.then(String::new).ok_or(error))?
+                let context = &reply.return_context;
+                let arguments = match extra.get("partial_json").and_then(Value::as_str) {
+                    Some(json) if is_marked => context.unfinished_arguments(&name, json),
+                    _ if is_unfinished && is_empty => String::new(),
+                    _ if is_marked => context.unfinished_arguments(&name, &input.to_string()),
+                    _ => context.unwrap_arguments(&name, &input)?,
                 };
                 let thought_signature = reply
                     .replay_projection()
@@ -182,7 +187,7 @@ pub(crate) fn encode_response(ir: IrResponse) -> Result<anthropic::Response> {
 
     for item in ir.outputs {
         match item {
-            IrOutputItem::Message { parts } => {
+            IrOutputItem::Message { parts, .. } => {
                 let mut text = String::new();
                 let mut citations: Vec<Value> = Vec::new();
                 for part in parts {

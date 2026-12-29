@@ -71,6 +71,8 @@ pub(crate) enum IrStreamEvent {
         slot: usize,
         final_text: Option<String>,
         close_item: bool,
+        /// The provider says that this text breaks off.
+        is_unfinished: bool,
     },
     RefusalDelta {
         slot: usize,

@@ -113,7 +113,7 @@ pub(crate) fn decode_response(
                     }
                 };
                 if !parts.is_empty() {
-                    outputs.push(IrOutputItem::Message { parts });
+                    outputs.push(IrOutputItem::message(parts));
                 }
             }
             Item::Known(KnownItem::FunctionCall {
@@ -273,13 +273,11 @@ pub(crate) fn decode_response(
                     .and_then(Value::as_str)
                     .filter(|t| !t.trim().is_empty())
                 {
-                    outputs.push(IrOutputItem::Message {
-                        parts: vec![IrOutputPart::Text {
-                            text: text.to_owned(),
-                            annotations: Vec::new(),
-                            logprobs: None,
-                        }],
-                    });
+                    outputs.push(IrOutputItem::message(vec![IrOutputPart::Text {
+                        text: text.to_owned(),
+                        annotations: Vec::new(),
+                        logprobs: None,
+                    }]));
                 }
             }
         }
@@ -389,7 +387,10 @@ pub(crate) fn encode_response(
     let mut rs_index = 0usize;
     for (item_idx, item) in ir.outputs.into_iter().enumerate() {
         match item {
-            IrOutputItem::Message { parts } => {
+            IrOutputItem::Message {
+                parts,
+                is_unfinished,
+            } => {
                 let mut content = Vec::new();
                 for part in parts {
                     match part {
@@ -418,7 +419,7 @@ pub(crate) fn encode_response(
                     "type": "message",
                     "id": format!("msg_{msg_index}"),
                     "role": "assistant",
-                    "status": "completed",
+                    "status": if is_unfinished { INCOMPLETE } else { "completed" },
                     "content": content,
                 });
                 msg_index += 1;

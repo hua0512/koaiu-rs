@@ -12,7 +12,7 @@ use crate::{
     Dialect, DialectError, Result,
     dialects::anthropic::{
         self, codec::anthropic_citations_to_annotations, event_says_unfinished,
-        types::is_unfinished_call,
+        partial::unfinished_call_id,
     },
     ir::{
         IrAnnotation, IrReasoningReplay, IrStopReason, ReturnContext,
@@ -287,12 +287,14 @@ impl AnthropicStreamIn {
         if block_type == "redacted_thinking" {
             self.projection.unrepresentable("/content/data")?;
         }
+        let unfinished_id = block.and_then(Value::as_object).map(unfinished_call_id);
+        let unfinished_id = unfinished_id.transpose()?.flatten();
         let kind = match block_type {
             "text" => AnthropicBlockKind::Text,
             "thinking" => AnthropicBlockKind::Thinking,
             "tool_use" => AnthropicBlockKind::ToolUse,
             "web_search_tool_result" => AnthropicBlockKind::WebSearchResult,
-            _ if block.is_some_and(is_unfinished_call) => AnthropicBlockKind::ToolUse,
+            _ if unfinished_id.is_some() => AnthropicBlockKind::ToolUse,
             _ if block.is_some_and(is_web_search_server_call) => AnthropicBlockKind::WebSearch,
             _ => return Ok(Vec::new()),
         };
@@ -323,7 +325,7 @@ impl AnthropicStreamIn {
                         .filter(|s| !s.trim().is_empty())
                         .ok_or(DialectError::UnexpectedShape("anthropic tool identity"))
                 };
-                let id = identity("id")?;
+                let id = unfinished_id.map_or_else(|| identity("id"), Ok)?;
                 if self.call_ids.len() >= MAX_ANTHROPIC_STREAM_BLOCKS || self.call_ids.contains(id)
                 {
                     return Err(DialectError::UnexpectedShape(
@@ -706,6 +708,7 @@ impl AnthropicStreamIn {
                     slot: open.slot,
                     final_text: Some(open.content),
                     close_item: true,
+                    is_unfinished: open.is_unfinished,
                 });
             }
             AnthropicBlockKind::Thinking => {
@@ -810,9 +813,8 @@ impl AnthropicStreamIn {
         let input = open.pending_input.unwrap_or(open.content);
         // The client already has the deltas, unless they were in a wrapper.
         let unsent = if self.return_context.wraps_arguments(&open.name) {
-            let envelope = serde_json::from_str(&input).unwrap_or_default();
-            let arguments = self.return_context.unwrap_arguments(&open.name, &envelope);
-            arguments.ok()
+            let context = &self.return_context;
+            Some(context.unfinished_arguments(&open.name, &input))
         } else {
             Some(input).filter(|input| is_seed && input != "{}")
         };

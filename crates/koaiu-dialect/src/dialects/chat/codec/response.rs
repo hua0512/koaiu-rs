@@ -169,7 +169,7 @@ pub(crate) fn decode_response(mut resp: Value, reply: &ResponseTranslator) -> Re
             if let Some(refusal) = refusal {
                 parts.push(IrOutputPart::Refusal(refusal));
             }
-            outputs.push(IrOutputItem::Message { parts });
+            outputs.push(IrOutputItem::message(parts));
         }
 
         for (idx, call) in tool_calls.into_iter().enumerate() {
@@ -278,7 +278,7 @@ pub(crate) fn encode_response(ir: IrResponse, reply: &ResponseTranslator) -> Res
 
     for item in ir.outputs {
         match item {
-            IrOutputItem::Message { parts } => {
+            IrOutputItem::Message { parts, .. } => {
                 for part in parts {
                     match part {
                         IrOutputPart::Text {

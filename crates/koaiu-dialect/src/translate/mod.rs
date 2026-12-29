@@ -967,7 +967,7 @@ impl ResponseTranslator {
             upstream: from,
         } = self.pair;
         if to != Dialect::OpenAiResponses {
-            ir.omit_misleading_calls();
+            ir.omit_misleading_items();
         }
         match to {
             Dialect::OpenAiResponses => {
@@ -1053,7 +1053,7 @@ impl ResponseTranslator {
             outbound.set_stop_sequence(stop);
         }
         if client != Dialect::OpenAiResponses {
-            whole.omit_misleading_calls();
+            whole.omit_misleading_items();
         }
         let projection = self.replay_projection();
         for event in whole.into_events() {

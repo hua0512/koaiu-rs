@@ -819,6 +819,8 @@ pub(crate) struct IrWebSearchHit {
 pub(crate) enum IrOutputItem {
     Message {
         parts: Vec<IrOutputPart>,
+        /// The provider says that this text breaks off.
+        is_unfinished: bool,
     },
     Reasoning {
         summary: Option<String>,

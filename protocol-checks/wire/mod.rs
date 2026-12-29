@@ -556,13 +556,21 @@ pub enum Spelling {
     Named,
     /// Comments between events, extra fields and payloads over several lines.
     Spread,
+    /// A blank line that does not end like the line before it. Relays that
+    /// write only one of the two cause this.
+    Mixed,
 }
 
-pub const SPELLINGS: [Spelling; 3] = [Spelling::Plain, Spelling::Named, Spelling::Spread];
+pub const SPELLINGS: [Spelling; 4] = [
+    Spelling::Plain,
+    Spelling::Named,
+    Spelling::Spread,
+    Spelling::Mixed,
+];
 
 pub fn sse(events: &[Value], spelling: Spelling) -> Bytes {
     let mut out = String::new();
-    for event in events {
+    for (at, event) in events.iter().enumerate() {
         let data = match event {
             Value::Null => "[DONE]".to_owned(),
             event => event.to_string(),
@@ -570,6 +578,10 @@ pub fn sse(events: &[Value], spelling: Spelling) -> Bytes {
         let name = event["type"].as_str();
         match spelling {
             Spelling::Plain => out.push_str(&format!("data: {data}\n\n")),
+            Spelling::Mixed => {
+                let (line, blank) = [("\n", "\r\n"), ("\r\n", "\n")][at % 2];
+                out.push_str(&format!("data: {data}{line}{blank}"));
+            }
             Spelling::Named => {
                 if let Some(name) = name {
                     out.push_str(&format!("event:{name}\r\n"));

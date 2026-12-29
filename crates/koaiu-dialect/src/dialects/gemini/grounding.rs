@@ -387,7 +387,7 @@ pub(crate) fn attach_grounding_annotations(
     let mut part_spans: Vec<(usize, usize)> = Vec::new();
     let mut concatenated = String::new();
     for (item_index, item) in outputs.iter().enumerate() {
-        let IrOutputItem::Message { parts } = item else {
+        let IrOutputItem::Message { parts, .. } = item else {
             continue;
         };
         for (part_index, part) in parts.iter().enumerate() {
@@ -427,7 +427,7 @@ pub(crate) fn attach_grounding_annotations(
         let Some((start_index, end_index)) = citation_char_range(text, start_byte, end_byte) else {
             continue;
         };
-        if let IrOutputItem::Message { parts } = &mut outputs[*item_index]
+        if let IrOutputItem::Message { parts, .. } = &mut outputs[*item_index]
             && let Some(IrOutputPart::Text { annotations, .. }) = parts.get_mut(*part_index)
         {
             annotations.push(IrAnnotation {

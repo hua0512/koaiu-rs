@@ -240,13 +240,11 @@ pub(crate) fn decode_response(
                     has_usable_output = true;
                     part_index_to_text_ordinal.insert(part_index, next_text_ordinal);
                     next_text_ordinal += 1;
-                    outputs.push(IrOutputItem::Message {
-                        parts: vec![IrOutputPart::Text {
-                            text,
-                            annotations: Vec::new(),
-                            logprobs: None,
-                        }],
-                    });
+                    outputs.push(IrOutputItem::message(vec![IrOutputPart::Text {
+                        text,
+                        annotations: Vec::new(),
+                        logprobs: None,
+                    }]));
                 }
                 if let Some(sig) = signature {
                     if let Some(replay) = outputs.iter_mut().rev().find_map(|item| match item {
@@ -285,13 +283,11 @@ pub(crate) fn decode_response(
                 has_usable_output = true;
                 part_index_to_text_ordinal.insert(part_index, next_text_ordinal);
                 next_text_ordinal += 1;
-                outputs.push(IrOutputItem::Message {
-                    parts: vec![IrOutputPart::Text {
-                        text: rendered,
-                        annotations: Vec::new(),
-                        logprobs: None,
-                    }],
-                });
+                outputs.push(IrOutputItem::message(vec![IrOutputPart::Text {
+                    text: rendered,
+                    annotations: Vec::new(),
+                    logprobs: None,
+                }]));
             }
         }
     }
@@ -427,7 +423,9 @@ pub(crate) fn encode_response(
                     ..Part::default()
                 });
             }
-            IrOutputItem::Message { parts: msg_parts } => {
+            IrOutputItem::Message {
+                parts: msg_parts, ..
+            } => {
                 for part in msg_parts {
                     match part {
                         IrOutputPart::Text {

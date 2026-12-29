@@ -206,6 +206,13 @@ fn an_unfinished_call_is_shown_without_its_wrapper() {
                 &serde_json::from_slice(&body).unwrap(),
             ));
         }
+        // Apart from the complete blocks it can also break off.
+        let mut body = whole(MESSAGES, &reply([], Stop::Tools));
+        body["incomplete_content"] = json!([{"type":"incomplete_tool_use","tool_use_id":"a",
+            "name":"tides","partial_json":input,"toolset_name":null}]);
+        let body = prepare().1.json(body.to_string().into()).unwrap();
+        let body = serde_json::from_slice(&body).unwrap();
+        seen.push(read_whole(RESPONSES, &body));
         for seen in seen {
             assert_eq!(seen.parts, [call("a", "tides", shown)], "{input}");
         }

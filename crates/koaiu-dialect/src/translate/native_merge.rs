@@ -11,7 +11,9 @@ use super::{ChatResponseNormalization, ResponseTranslator, normalize_chat_respon
 use crate::{
     Dialect, DialectError, Result,
     dialects::{
-        anthropic::{self, event_says_unfinished, says_unfinished},
+        anthropic::{
+            self, INCOMPLETE_CONTENT, event_says_unfinished, into_partial, says_unfinished,
+        },
         chat::calls::CallPlaces,
         gemini::{self, PartialFunctionCall, incomplete_partial_call_error},
         responses::{
@@ -385,22 +387,21 @@ impl MessagesMerge {
         let stop = self.message.get("stop_reason").and_then(Value::as_str);
         let stops_early = stop.is_some_and(|stop| anthropic::stop_reason(stop).stops_early());
         let mut content = Vec::with_capacity(self.blocks.len());
+        let mut partial = Vec::new();
         for block in self.blocks.into_values() {
             if block.is_open {
                 return Err(DialectError::UnexpectedShape(
                     "anthropic message stopped with open blocks",
                 ));
             }
-            let mut fields = block.fields;
-            // The object of a call does not say that it is unfinished, so a
-            // client would run it.
-            let kind = fields.get("type").and_then(Value::as_str);
-            if block.is_unfinished && kind.is_some_and(anthropic::is_client_call) {
+            if block.is_unfinished {
+                partial.push(into_partial(block.fields, block.input));
                 continue;
             }
+            let mut fields = block.fields;
             if !block.input.is_empty() {
                 // An object cannot say that its input was cut off.
-                if (stops_early || block.is_unfinished) && is_unfinished(&block.input) {
+                if stops_early && is_unfinished(&block.input) {
                     continue;
                 }
                 fields.insert("input".to_owned(), completed_object(&block.input)?);
@@ -408,6 +409,14 @@ impl MessagesMerge {
             content.push(Value::Object(fields));
         }
         self.message.insert("content".to_owned(), content.into());
+        match self.message.get_mut(INCOMPLETE_CONTENT) {
+            Some(Value::Array(blocks)) => blocks.extend(partial),
+            _ if partial.is_empty() => {}
+            _ => {
+                let blocks = partial.into();
+                self.message.insert(INCOMPLETE_CONTENT.to_owned(), blocks);
+            }
+        }
         if !self.has_output_count
             && let Some(usage) = self.message.get_mut("usage").and_then(Value::as_object_mut)
         {

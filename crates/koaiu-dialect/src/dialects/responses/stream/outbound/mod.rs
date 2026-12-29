@@ -306,7 +306,7 @@ impl ResponsesStreamOut {
                     frame.write_to(out);
                 }
                 self.write_text_delta_into(slot, &text, None, out);
-                for frame in self.on_text_done(slot, Some(text), true)? {
+                for frame in self.on_text_done(slot, Some(text), true, false)? {
                     frame.write_to(out);
                 }
                 Ok(())
@@ -535,7 +535,7 @@ impl ResponsesStreamOut {
                 slot,
                 final_text,
                 close_item,
-                ..
+                is_unfinished,
             } => {
                 if let Some(text) = &final_text
                     && let Some(OpenResponsesSlot::Message { text: existing, .. }) =
@@ -544,7 +544,7 @@ impl ResponsesStreamOut {
                 {
                     self.charge_bytes(text.len())?;
                 }
-                self.on_text_done(slot, final_text, close_item)?
+                self.on_text_done(slot, final_text, close_item, is_unfinished)?
             }
             IrStreamEvent::ReasoningStart { slot, replay } => {
                 self.check_slot_cap(slot)?;
@@ -873,6 +873,7 @@ impl ResponsesStreamOut {
         slot: usize,
         final_text: Option<String>,
         close_item: bool,
+        is_unfinished: bool,
     ) -> Result<Vec<OutboundSseFrame>> {
         if let Some(final_text) = final_text
             && let Some(OpenResponsesSlot::Message { text, .. }) = self.open_slots.get_mut(&slot)
@@ -884,7 +885,7 @@ impl ResponsesStreamOut {
         if !close_item {
             return Ok(Vec::new());
         }
-        self.close_slot(slot)
+        self.close_slot_with_status(slot, is_unfinished)
     }
 
     fn open_reasoning_slot(

@@ -117,8 +117,8 @@ impl ReplyFold {
     }
 
     fn parts(&mut self, slot: usize) -> Option<&mut Vec<IrOutputPart>> {
-        match self.item(slot, || IrOutputItem::Message { parts: Vec::new() }) {
-            IrOutputItem::Message { parts } => Some(parts),
+        match self.item(slot, || IrOutputItem::message(Vec::new())) {
+            IrOutputItem::Message { parts, .. } => Some(parts),
             _ => None,
         }
     }
@@ -254,7 +254,20 @@ impl ReplyFold {
                     raw_error,
                 });
             }
-            // The deltas already carried the text that `TextDone` repeats.
+            // The deltas already carried the text that this repeats.
+            Event::TextDone {
+                slot,
+                is_unfinished: true,
+                ..
+            } => {
+                let item = self.items.get(&slot).copied();
+                if let Some(index) = item
+                    && let IrOutputItem::Message { is_unfinished, .. } =
+                        &mut self.reply.outputs[index]
+                {
+                    *is_unfinished = true;
+                }
+            }
             Event::TextDone { .. } | Event::Ping => {}
         }
         Ok(())
@@ -358,7 +371,7 @@ impl ReplyFold {
         }
         // A block that was opened and never written has no content.
         self.reply.outputs.retain(|item| match item {
-            IrOutputItem::Message { parts } => !parts.is_empty(),
+            IrOutputItem::Message { parts, .. } => !parts.is_empty(),
             IrOutputItem::Reasoning { summary, replay } => summary.is_some() || replay.is_some(),
             _ => true,
         });
@@ -408,6 +421,14 @@ fn annotate(parts: &mut Vec<IrOutputPart>, mut annotation: IrAnnotation) {
 }
 
 impl IrOutputItem {
+    /// A text that nothing says to be unfinished.
+    pub(crate) fn message(parts: Vec<IrOutputPart>) -> Self {
+        Self::Message {
+            parts,
+            is_unfinished: false,
+        }
+    }
+
     /// Whether this is a call that a client can run.
     pub(crate) fn is_whole_call(&self) -> bool {
         matches!(self, Self::ToolCall(call) if call.status.as_deref() != Some(INCOMPLETE))
@@ -415,12 +436,15 @@ impl IrOutputItem {
 }
 
 impl IrResponse {
-    /// Leave out the calls that only their status shows to be unfinished.
+    /// Leave out the items that only their status shows to be unfinished.
     /// Responses alone has this status, so elsewhere they would look complete.
     /// Arguments that break off show it in any format. Empty ones do not,
-    /// because they can also mean a call without arguments.
-    pub(crate) fn omit_misleading_calls(&mut self) {
+    /// because they can also mean a call without arguments. A text shows it
+    /// only together with a reply that was cut short.
+    pub(crate) fn omit_misleading_items(&mut self) {
+        let is_cut_short = self.stop_reason.stops_early();
         self.outputs.retain(|item| match item {
+            IrOutputItem::Message { is_unfinished, .. } => is_cut_short || !is_unfinished,
             IrOutputItem::ToolCall(call) => {
                 let arguments = call.arguments.trim();
                 item.is_whole_call() || !arguments.is_empty() && is_unfinished(arguments)
@@ -441,7 +465,10 @@ impl IrResponse {
         }];
         for (slot, item) in self.outputs.into_iter().enumerate() {
             match item {
-                IrOutputItem::Message { parts } => unfold_message(slot, parts, &mut events),
+                IrOutputItem::Message {
+                    parts,
+                    is_unfinished,
+                } => unfold_message(slot, parts, is_unfinished, &mut events),
                 IrOutputItem::Reasoning { summary, replay } => {
                     let replay = replay.filter(|replay| match replay {
                         IrReasoningReplay::ChatDetails(details) => value_nonempty(details),
@@ -505,7 +532,12 @@ impl IrResponse {
     }
 }
 
-fn unfold_message(slot: usize, parts: Vec<IrOutputPart>, events: &mut Vec<IrStreamEvent>) {
+fn unfold_message(
+    slot: usize,
+    parts: Vec<IrOutputPart>,
+    is_unfinished: bool,
+    events: &mut Vec<IrStreamEvent>,
+) {
     use IrStreamEvent as Event;
     let mut offset = 0;
     for part in parts {
@@ -542,5 +574,6 @@ fn unfold_message(slot: usize, parts: Vec<IrOutputPart>, events: &mut Vec<IrStre
         slot,
         final_text: None,
         close_item: true,
+        is_unfinished,
     });
 }

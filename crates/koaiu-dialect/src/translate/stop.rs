@@ -73,7 +73,7 @@ impl StopFilter {
     pub(super) fn apply(mut self, response: &mut IrResponse) {
         let mut last_text = None;
         for item in &mut response.outputs {
-            if let IrOutputItem::Message { parts } = item {
+            if let IrOutputItem::Message { parts, .. } = item {
                 for part in parts {
                     if let IrOutputPart::Text {
                         text,

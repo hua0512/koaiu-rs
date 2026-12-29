@@ -8,7 +8,10 @@ use serde_json::{Map, Value, json};
 use super::{ReplyError, ReplyLimit};
 use crate::{
     Dialect, DialectError,
-    dialects::{anthropic::says_unfinished, responses::items::is_call_finished},
+    dialects::{
+        anthropic::{open_partial, says_unfinished, take_partial},
+        responses::items::is_call_finished,
+    },
     sse::serialize_sse_payload_into,
     tools::arguments::argument_text,
 };
@@ -145,7 +148,10 @@ fn split_chat(
 }
 
 fn split_messages(mut message: Fields, out: &mut SseOutput) -> Result<(), ReplyError> {
-    let blocks = take_list(&mut message, "content");
+    let partial = take_partial(&mut message).into_iter();
+    let partial = partial.map(|block| (block.into(), true));
+    let blocks = take_list(&mut message, "content").into_iter();
+    let blocks = blocks.map(|block| (block, false)).chain(partial);
     message.insert("content".to_owned(), json!([]));
     // These fields are only known when the reply ends.
     let mut delta = Map::new();
@@ -170,9 +176,15 @@ fn split_messages(mut message: Fields, out: &mut SseOutput) -> Result<(), ReplyE
         out.event(name.as_deref(), &data)
     };
     event(json!({"type": "message_start", "message": message}))?;
-    for (index, block) in blocks.into_iter().enumerate() {
+    for (index, (block, is_partial)) in blocks.enumerate() {
         let mut block = object(block)?;
-        let is_unfinished = says_unfinished(&block);
+        let is_unfinished = is_partial || says_unfinished(&block);
+        let input = if is_partial {
+            open_partial(&mut block)
+        } else {
+            let input = block.get_mut("input").filter(|input| !input.is_null());
+            input.map(|input| std::mem::replace(input, json!({})).to_string())
+        };
         let mut deltas = Vec::new();
         for (key, kind) in [
             ("text", "text_delta"),
@@ -189,9 +201,8 @@ fn split_messages(mut message: Fields, out: &mut SseOutput) -> Result<(), ReplyE
                 citations.map(|citation| json!({"type": "citations_delta", "citation": citation})),
             );
         }
-        if let Some(input) = block.get_mut("input") {
-            let input = std::mem::replace(input, json!({}));
-            deltas.push(json!({"type": "input_json_delta", "partial_json": input.to_string()}));
+        if let Some(json) = input.filter(|json| !json.is_empty()) {
+            deltas.push(json!({"type": "input_json_delta", "partial_json": json}));
         }
         event(json!({"type": "content_block_start", "index": index, "content_block": block}))?;
         for delta in deltas {
