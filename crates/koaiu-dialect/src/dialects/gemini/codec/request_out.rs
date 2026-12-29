@@ -1,6 +1,6 @@
 //! Neutral IR → Google Gemini `generateContent` request encoder.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
@@ -15,9 +15,9 @@ use crate::{
     ir::{
         IrCallSignature, IrContentPart, IrInputItem, IrMedia, IrMediaKind, IrMediaSource,
         IrOutputFormat, IrReasoningReplay, IrRequest, IrRole, IrThinkingMode, IrThinkingRequest,
-        IrToolArguments, IrToolChoice, IrToolKind, IrToolResultContent, RequestOptions,
-        ReturnContext, TOOL_ERROR_PREFIX, flatten_namespace_tool_name,
-        tool_catalog::{LoweredToolKind, ResolvedToolChoice, ToolCatalog, parse_tool_arguments},
+        IrToolChoice, IrToolKind, IrToolResultContent, RequestOptions, ReturnContext,
+        TOOL_ERROR_PREFIX, flatten_namespace_tool_name,
+        tool_catalog::{LoweredToolKind, ResolvedToolChoice, ToolCatalog},
         tool_history::ToolHistory,
     },
 };
@@ -223,37 +223,16 @@ fn encode_items_to_contents(
 
     let items = normalize_gemini_tool_pairing(items, history);
 
-    let mut output_positions: HashMap<String, Vec<usize>> = HashMap::new();
-    for (idx, item) in items.iter().enumerate() {
-        if let IrInputItem::ToolResult(result) = item
-            && !result.call_id.is_empty()
-        {
-            output_positions
-                .entry(result.call_id.clone())
-                .or_default()
-                .push(idx);
-        }
-    }
-
     let mut call_names: HashMap<String, String> = HashMap::new();
     let mut contents: Vec<Content> = Vec::new();
     let mut sibling_media: Vec<Part> = Vec::new();
 
-    for (item_index, item) in items.into_iter().enumerate() {
+    for item in items {
         if !matches!(&item, IrInputItem::ToolResult(_)) {
             for part in sibling_media.drain(..) {
                 push_part(&mut contents, "user", part);
             }
         }
-        let has_matching_output = match &item {
-            IrInputItem::ToolCall(call) => {
-                call.call_id.is_empty()
-                    || output_positions
-                        .get(&call.call_id)
-                        .is_some_and(|positions| positions.iter().any(|pos| *pos > item_index))
-            }
-            _ => true,
-        };
         let model_turn_has_call = contents.last().is_some_and(|turn| {
             turn.role == "model" && turn.parts.iter().any(|part| part.function_call.is_some())
         });
@@ -273,7 +252,7 @@ fn encode_items_to_contents(
             }
             IrInputItem::ToolCall(call) => {
                 if call.thought_signature.is_some()
-                    && (!has_matching_output || model_turn_has_call)
+                    && model_turn_has_call
                     && !options.may_omit_signatures()
                 {
                     return Err(ConversionDiagnostic::rejected(
@@ -288,18 +267,8 @@ fn encode_items_to_contents(
                     Some(ns) => flatten_namespace_tool_name(ns, &call.name),
                     None => call.name,
                 };
-                let args = match call.arguments {
-                    IrToolArguments::JsonString(s) => parse_tool_arguments(&s)?,
-                    IrToolArguments::JsonValue(v) => v,
-                    IrToolArguments::RawText(text) => json!({ "input": text }),
-                };
-                if !has_matching_output {
-                    history.unanswered_calls += 1;
-                    continue;
-                }
-                if !call.call_id.is_empty() && !flat_name.is_empty() {
-                    call_names.insert(call.call_id.clone(), flat_name.clone());
-                }
+                let args = call.arguments.into_object()?;
+                call_names.insert(call.call_id.clone(), flat_name.clone());
                 let decoded_sig = match call.thought_signature {
                     Some(IrCallSignature::Gemini(sig)) if !sig.is_empty() => Some(sig),
                     _ => None,
@@ -427,18 +396,13 @@ fn normalize_gemini_tool_pairing(
     items: Vec<IrInputItem>,
     history: &mut ToolHistory,
 ) -> Vec<IrInputItem> {
-    let mut output_queues: HashMap<String, VecDeque<usize>> = HashMap::new();
+    let mut results: HashMap<String, usize> = HashMap::new();
     for (idx, item) in items.iter().enumerate() {
-        if let IrInputItem::ToolResult(result) = item
-            && !result.call_id.is_empty()
-        {
-            output_queues
-                .entry(result.call_id.clone())
-                .or_default()
-                .push_back(idx);
+        if let IrInputItem::ToolResult(result) = item {
+            results.insert(result.call_id.clone(), idx);
         }
     }
-    if output_queues.is_empty() {
+    if results.is_empty() {
         return items;
     }
 
@@ -453,19 +417,8 @@ fn normalize_gemini_tool_pairing(
         if matches!(slots[idx], Some(IrInputItem::ToolCall(_))) {
             let item = slots[idx].take().expect("checked above");
             history.moved_results += ahead.drain().count();
-            if let IrInputItem::ToolCall(call) = &item
-                && !call.call_id.is_empty()
-                && let Some(queue) = output_queues.get_mut(&call.call_id)
-            {
-                while let Some(&pos) = queue.front() {
-                    if pos > idx {
-                        break;
-                    }
-                    queue.pop_front();
-                }
-                if let Some(pos) = queue.pop_front() {
-                    pending_outputs.push(pos);
-                }
+            if let IrInputItem::ToolCall(call) = &item {
+                pending_outputs.extend(results.remove(&call.call_id));
             }
             out.push(item);
             continue;

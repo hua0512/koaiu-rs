@@ -55,10 +55,13 @@ pub(crate) fn decode_request(body: crate::translate::RequestInput<'_>) -> Result
         tools.push(decode_anthropic_tool(tool, format!("/tools/{index}")));
     }
 
-    let system = req.system.map(decode_system).unwrap_or_default();
+    let mut tool_history = ToolHistory::default();
+    let system = req
+        .system
+        .map(|system| decode_system(system, &mut tool_history));
+    let system = system.unwrap_or_default();
 
     let mut config_effort_override: Option<String> = None;
-    let mut tool_history = ToolHistory::default();
     let items = decode_messages(req.messages, &mut config_effort_override, &mut tool_history)?;
 
     let output_config = req.extra.get("output_config");
@@ -304,7 +307,7 @@ fn decode_anthropic_tool(tool: Value, path: String) -> IrTool {
     }
 }
 
-fn decode_system(system: System) -> Vec<IrSystemBlock> {
+fn decode_system(system: System, history: &mut ToolHistory) -> Vec<IrSystemBlock> {
     match system {
         System::Text(text) => {
             let stripped = anthropic::strip_billing_attribution(&text);
@@ -324,6 +327,8 @@ fn decode_system(system: System) -> Vec<IrSystemBlock> {
             }
         }
         System::Blocks(blocks) => {
+            let is_text = |block: &&Value| block.get("text").is_some_and(Value::is_string);
+            history.unsupported_content += blocks.len() - blocks.iter().filter(is_text).count();
             let preserve_text = blocks
                 .iter()
                 .any(|block| block.get("cache_control").is_some());

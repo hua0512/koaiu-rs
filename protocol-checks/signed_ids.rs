@@ -7,7 +7,7 @@ use std::{
 use bytes::Bytes;
 use koaiu_dialect::{
     Dialect, DialectPair, RequestOptions,
-    diagnostics::ConversionCode,
+    diagnostics::{ConversionCode, Omission},
     reasoning::{
         ReplayCleaning, ReplayMaterialRef, ReplayTrust, RequestReplay, UnrecoverableReason,
         encode_chat_signed_id_inline as inline, encode_chat_signed_id_ref, gemini_sig_key,
@@ -553,6 +553,53 @@ fn chat_calls_stay_apart_without_cleaning() {
         let part = &out["contents"][turn]["parts"][0];
         assert_eq!(part["thoughtSignature"], signature);
         assert_eq!(part["functionCall"]["id"], id);
+    }
+}
+
+/// A lost or repeated result is no reason to refuse a history, only because
+/// some IDs in it carry a signature.
+#[test]
+fn signed_calls_do_not_need_a_perfect_history() {
+    let signed = inline("a", "ours");
+    let options = RequestOptions::default()
+        .with_model("m")
+        .omit_unusable_signatures();
+    for (steps, expected, omission) in [
+        (
+            vec![Call(&signed), Reply("lost"), Reply(&signed)],
+            ["a", "a"],
+            Omission::UnmatchedResults(1),
+        ),
+        (
+            vec![Reply(&signed), Call(&signed), Reply(&signed)],
+            ["a", "a"],
+            Omission::UnmatchedResults(1),
+        ),
+        (
+            vec![Call(&signed), Reply(&signed), Reply(&signed)],
+            ["a", "a"],
+            Omission::RepeatedResults(1),
+        ),
+        // The client took the signature off both of them.
+        (
+            vec![Call(&signed), Reply("a"), Reply("a")],
+            ["a", "a"],
+            Omission::RepeatedResults(1),
+        ),
+    ] {
+        for upstream in [RESPONSES, MESSAGES, GEMINI] {
+            let pair = DialectPair {
+                client: CHAT,
+                upstream,
+            };
+            let sent = pair
+                .request_with_options(history(CHAT, &steps), &options)
+                .unwrap();
+            assert_eq!(sent.omissions(), Some(&[omission][..]), "{pair:?}");
+            assert_eq!(sent.repairs(), Some(&[][..]), "{pair:?}");
+            let body = serde_json::from_slice(sent.body()).unwrap();
+            assert_eq!(ids(upstream, &body), expected, "{pair:?} {steps:?}");
+        }
     }
 }
 

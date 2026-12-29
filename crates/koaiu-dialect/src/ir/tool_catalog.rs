@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::{
     Dialect, DialectError, Result,
@@ -337,12 +337,4 @@ impl ToolCatalog {
         }
         Ok(flat)
     }
-}
-
-pub(crate) fn parse_tool_arguments(arguments: &str) -> Result<Value> {
-    if arguments.trim().is_empty() {
-        return Ok(json!({}));
-    }
-    serde_json::from_str(arguments)
-        .map_err(|_| DialectError::UnexpectedShape("function_call.arguments are invalid JSON"))
 }

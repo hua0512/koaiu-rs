@@ -180,18 +180,23 @@ impl<'a> SignedIds<'a> {
 ///
 /// `ids` holds each ID in wire order, and whether a call introduces it there.
 /// Returns the IDs that change, or the position of a result that does not say
-/// which call it belongs to.
+/// which of several calls it belongs to. A result without any call is fine.
 pub(crate) fn unsigned_chat_ids<P: Copy>(ids: Vec<(P, &str, bool)>) -> Result<Vec<Rename<P>>, P> {
     let is_signed = |id: &str| strip_chat_signed_id(id) != id;
     if !ids.iter().any(|(_, id, _)| is_signed(id)) {
         return Ok(Vec::new());
     }
     let ids = SignedIds::link(ids, Dialect::OpenAiChatCompletions);
-    let unresolved = |at: &&Occurrence<'_, P>| !at.introduces && at.names.is_none();
-    match ids.all.iter().find(unresolved) {
-        Some(at) => Err(at.at),
-        None => Ok(ids.rename(is_signed).0),
+    let mut called = HashSet::new();
+    for at in &ids.all {
+        let own = strip_chat_signed_id(at.id);
+        if at.introduces {
+            called.insert(own);
+        } else if at.names.is_none() && called.contains(own) {
+            return Err(at.at);
+        }
     }
+    Ok(ids.rename(is_signed).0)
 }
 
 impl<'a, P: Clone> SignedIds<'a, P> {
@@ -204,6 +209,7 @@ impl<'a, P: Clone> SignedIds<'a, P> {
         // call that still waits for a result.
         let is_chat = dialect == Dialect::OpenAiChatCompletions;
         let mut waiting = HashMap::<&str, HashSet<&str>>::new();
+        let mut answered = HashMap::<&str, &str>::new();
         let mut fixed = Vec::new();
         let link = |(at, id, introduces)| {
             let itself = introduced.contains(id).then_some(id);
@@ -215,13 +221,18 @@ impl<'a, P: Clone> SignedIds<'a, P> {
                     open.insert(id);
                 } else if !open.remove(id) && (own == id || itself.is_none()) {
                     names = match open.len() {
-                        0 => itself,
+                        // A result can repeat.
+                        0 => itself.or_else(|| answered.get(id).copied()),
                         1 => open.drain().next(),
                         _ => None,
                     };
-                    if names.is_none() {
-                        fixed.extend(open.drain());
-                    }
+                    match names {
+                        Some(call) => answered.insert(id, call),
+                        None => {
+                            fixed.extend(open.drain());
+                            answered.remove(id)
+                        }
+                    };
                 }
             }
             fixed.extend(names.is_none().then_some(id));

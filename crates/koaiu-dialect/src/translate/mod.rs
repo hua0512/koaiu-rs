@@ -21,10 +21,7 @@ use crate::{
     diagnostics::{ConversionCode, ConversionDiagnostic, Omission, Repair},
     dialects,
     error::{DialectError, Result},
-    ir::{
-        IrOutputItem, IrResponse, ReturnContext, controls::CarriesControl, separate_repeated_calls,
-        validate,
-    },
+    ir::{IrOutputItem, IrResponse, ReturnContext, controls::CarriesControl, validate},
     terminal::{self, Failure},
 };
 
@@ -324,9 +321,8 @@ impl<B> RequestTranslation<B> {
         self.facts.as_ref().and_then(|facts| facts.stream)
     }
 
-    /// Request controls the upstream format or model did not accept, and tool
-    /// calls and results that could not be carried because the history is
-    /// broken.
+    /// Request controls the upstream format or model did not accept, and
+    /// calls, results and content of the history that could not be carried.
     ///
     /// `Some` with an empty slice means everything in the scope of
     /// [`Omission`] was carried. `None` means the body passed through
@@ -472,10 +468,12 @@ fn translate_request<B: RequestOutput>(
         Dialect::GeminiGenerateContent => dialects::gemini::codec::decode_request(body)?,
         _ => return Err(DialectError::UnsupportedPair { from, to }),
     };
-    separate_repeated_calls(&mut ir.items).map_err(|path| {
-        ConversionDiagnostic::rejected(from, to, path, ConversionCode::UnresolvedHistory)
-    })?;
+    let unresolved =
+        |path| ConversionDiagnostic::rejected(from, to, path, ConversionCode::UnresolvedHistory);
+    let mut history = std::mem::take(&mut ir.tool_history);
     return_context.record_call_ids(&ir.items);
+    let new_ids = history.link(&mut ir.items, to).map_err(unresolved)?;
+    return_context.add_call_ids(new_ids);
     if let Some(model) = options
         .model_override
         .as_deref()
@@ -506,7 +504,6 @@ fn translate_request<B: RequestOutput>(
         repairs: Vec::new(),
     };
     let mut requested = std::mem::take(&mut ir.requested);
-    let mut history = std::mem::take(&mut ir.tool_history);
     if options.model_facts.reasoning == Some(false) {
         ir.thinking = None;
         requested.reasoning_is_off();
@@ -515,11 +512,14 @@ fn translate_request<B: RequestOutput>(
     if options.strips_foreign_replay() {
         validate::strip_foreign_reasoning(&mut ir, to);
     }
+    history
+        .settle(&mut ir.items, to, options)
+        .map_err(unresolved)?;
     validate::adapt_controls(&mut ir, to, &options.model_facts, return_context);
     let mut finish = |out: &dyn CarriesControl| facts.omissions = requested.omitted_from(out);
     let body = match to {
         Dialect::OpenAiResponses => {
-            let out = dialects::responses::codec::encode_request(ir, options)?;
+            let out = dialects::responses::codec::encode_request(ir, options, &mut history)?;
             finish(&out);
             B::encode(out)
         }

@@ -8,9 +8,9 @@ use crate::{
     ir::{
         ARGUMENT_WRAPPER_PROPERTY, IrContentPart, IrInputItem, IrMedia, IrMediaKind, IrMediaSource,
         IrOutputFormat, IrReasoningReplay, IrRequest, IrRole, IrSystemBlock, IrThinkingMode,
-        IrThinkingRequest, IrToolArguments, IrToolResultContent, RequestOptions, ReturnContext,
+        IrThinkingRequest, IrToolResultContent, RequestOptions, ReturnContext,
         flatten_namespace_tool_name, sanitize_anthropic_tool_id,
-        tool_catalog::{LoweredToolKind, ResolvedToolChoice, ToolCatalog, parse_tool_arguments},
+        tool_catalog::{LoweredToolKind, ResolvedToolChoice, ToolCatalog},
         tool_history::{ToolCalls, ToolHistory},
     },
 };
@@ -72,8 +72,7 @@ pub(crate) fn encode_request(
         push_system_block(&mut system, block)?;
     }
 
-    let mark_unanswered = options.mark_unanswered_calls;
-    let mut messages = encode_items_to_messages(ir.items, &mut system, mark_unanswered, history)?;
+    let mut messages = encode_items_to_messages(ir.items, &mut system, history)?;
 
     for message in &mut messages {
         if let anthropic::Content::Blocks(blocks) = &mut message.content {
@@ -343,7 +342,6 @@ fn append_system_json_block(system: &mut Option<System>, block: Value) {
 fn encode_items_to_messages(
     mut items: Vec<IrInputItem>,
     system: &mut Option<System>,
-    mark_unanswered: bool,
     history: &mut ToolHistory,
 ) -> Result<Vec<anthropic::Message>> {
     // Preserve bare-string user turn fast shape (`Content::Text`).
@@ -382,6 +380,7 @@ fn encode_items_to_messages(
                 ..
             } => {
                 let anthropic_role = match role {
+                    IrRole::Tool => continue,
                     IrRole::Assistant => "assistant",
                     IrRole::System | IrRole::Developer => "system",
                     IrRole::User | IrRole::Other => "user",
@@ -393,7 +392,8 @@ fn encode_items_to_messages(
                         _ => false,
                     });
                 for part in parts {
-                    let Some(block) = encode_anthropic_part(part, allow_media, preserve_text)
+                    let Some(block) =
+                        encode_anthropic_part(part, allow_media, preserve_text, history)
                     else {
                         continue;
                     };
@@ -439,11 +439,7 @@ fn encode_items_to_messages(
                     Some(ns) => flatten_namespace_tool_name(ns, &call.name),
                     None => call.name,
                 };
-                let input = match call.arguments {
-                    IrToolArguments::JsonString(s) => parse_tool_arguments(&s)?,
-                    IrToolArguments::JsonValue(v) => v,
-                    IrToolArguments::RawText(text) => json!({ "input": text }),
-                };
+                let input = call.arguments.into_object()?;
                 let mut extra = Map::new();
                 if let Some(control) = call.cache_control {
                     extra.insert("cache_control".to_owned(), control);
@@ -462,13 +458,8 @@ fn encode_items_to_messages(
             }
             IrInputItem::ToolResult(result) => {
                 let Some((message, answer)) = calls.answer(&result.call_id) else {
-                    history.unmatched_results += 1;
                     continue;
                 };
-                if answer.is_some() {
-                    history.repeated_results += 1;
-                    continue;
-                }
                 if !messages[message + 1..].iter().all(is_empty) {
                     history.moved_results += 1;
                 }
@@ -477,7 +468,7 @@ fn encode_items_to_messages(
                     IrToolResultContent::Parts { parts, .. } => {
                         let blocks: Vec<Value> = parts
                             .into_iter()
-                            .filter_map(encode_anthropic_tool_result_part)
+                            .filter_map(|part| encode_anthropic_tool_result_part(part, history))
                             .collect();
                         Value::Array(blocks)
                     }
@@ -502,11 +493,11 @@ fn encode_items_to_messages(
                     });
                 }
             }
-            IrInputItem::NativeHistory { .. } => {}
+            IrInputItem::NativeHistory { .. } => history.unsupported_content += 1,
         }
     }
 
-    let messages = attach_tool_results(messages, calls, mark_unanswered, history);
+    let messages = attach_tool_results(messages, calls, history);
     Ok(merge_consecutive_messages(messages))
 }
 
@@ -514,6 +505,7 @@ fn encode_anthropic_part(
     part: IrContentPart,
     allow_media: bool,
     preserve_text: bool,
+    history: &mut ToolHistory,
 ) -> Option<ContentBlock> {
     match part {
         IrContentPart::Text {
@@ -531,13 +523,17 @@ fn encode_anthropic_part(
             Some(ContentBlock::Known(KnownBlock::Text { text, extra }))
         }
         IrContentPart::Media(media) if allow_media => {
-            encode_anthropic_media(media).map(ContentBlock::Unknown)
+            let block = history.if_supported(encode_anthropic_media(media));
+            block.map(ContentBlock::Unknown)
         }
-        _ => None,
+        _ => history.if_supported(None),
     }
 }
 
-fn encode_anthropic_tool_result_part(part: IrContentPart) -> Option<Value> {
+fn encode_anthropic_tool_result_part(
+    part: IrContentPart,
+    history: &mut ToolHistory,
+) -> Option<Value> {
     match part {
         IrContentPart::Text {
             text,
@@ -554,8 +550,8 @@ fn encode_anthropic_tool_result_part(part: IrContentPart) -> Option<Value> {
             }
             Some(block)
         }
-        IrContentPart::Media(media) => encode_anthropic_media(media),
-        _ => None,
+        IrContentPart::Media(media) => history.if_supported(encode_anthropic_media(media)),
+        IrContentPart::Unsupported { .. } => history.if_supported(None),
     }
 }
 
@@ -891,11 +887,10 @@ fn is_thinking_block(block: &ContentBlock) -> bool {
 }
 
 /// Put the results of each message directly after it, as this format requires.
-/// A call without a result is left out, or answered with an error.
+/// Answer a call that still has none with an error.
 fn attach_tool_results(
     messages: Vec<anthropic::Message>,
     mut calls: ToolCalls<ContentBlock>,
-    mark_unanswered: bool,
     history: &mut ToolHistory,
 ) -> Vec<anthropic::Message> {
     let mut out = Vec::with_capacity(messages.len());
@@ -906,24 +901,18 @@ fn attach_tool_results(
         }
     };
     for (index, message) in messages.into_iter().enumerate() {
-        let mut blocks = message.content.into_blocks();
+        let blocks = message.content.into_blocks();
         let mut found = calls.take(index).into_iter();
         let mut results = Vec::with_capacity(found.len());
-        blocks.retain(|block| {
+        for block in &blocks {
             let ContentBlock::Known(KnownBlock::ToolUse { id, .. }) = block else {
-                return true;
+                continue;
             };
-            if let Some(result) = found.next().flatten() {
-                results.push(result);
-            } else if mark_unanswered {
+            results.push(found.next().flatten().unwrap_or_else(|| {
                 history.marked_calls += 1;
-                results.push(missing_result(id.clone()));
-            } else {
-                history.unanswered_calls += 1;
-                return false;
-            }
-            true
-        });
+                missing_result(id.clone())
+            }));
+        }
         push(message.role, blocks);
         push("user".to_owned(), results);
     }

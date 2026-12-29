@@ -96,7 +96,7 @@ impl ConversionDiagnostic {
 /// adjusted to a supported level and settings that only shape the reply.
 ///
 /// Each kind of loss in the history has a count, and each call or result is
-/// in one of them. A result that was kept but had to move is a [`Repair`].
+/// in at most one of them. What was changed but kept is a [`Repair`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum Omission {
@@ -109,15 +109,18 @@ pub enum Omission {
     /// Number of tool calls without a result after them. Messages, Chat
     /// Completions and GenerateContent require one for every call.
     UnansweredCalls(usize),
-    /// Number of tool calls that have no name, or whose arguments are not
-    /// JSON and the upstream format is Chat Completions.
+    /// Number of tool calls that have no name.
     MalformedCalls(usize),
     /// Number of tool results without a call before them. This includes the
-    /// results of malformed calls.
+    /// results of malformed calls, and messages with the role of a tool that
+    /// do not say which call they answer.
     UnmatchedResults(usize),
-    /// Number of further results for calls that already had one. Messages gets
-    /// the first result of a call, and Chat Completions the last.
+    /// Number of results that repeat, in every detail, the one that their call
+    /// already has. A result that differs from it is an error instead.
     RepeatedResults(usize),
+    /// Number of items and content parts, in the history or the system prompt,
+    /// that the upstream format or this version has no form for.
+    UnsupportedContent(usize),
 }
 
 /// A change to the tool history that keeps it usable for the upstream.
@@ -134,6 +137,10 @@ pub enum Repair {
     /// Number of tool calls that had no result and got one that says so. See
     /// [`RequestOptions::mark_unanswered_calls`](crate::RequestOptions::mark_unanswered_calls).
     MarkedCalls(usize),
+    /// Number of tool calls whose arguments were no JSON object. Their text is
+    /// now in an object, under the key `invalid_arguments`. Chat Completions
+    /// only needs this if they are not JSON at all.
+    WrappedArguments(usize),
 }
 
 fn read_path<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {

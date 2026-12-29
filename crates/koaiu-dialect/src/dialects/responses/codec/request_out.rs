@@ -11,7 +11,7 @@ use crate::{
         IrMediaSource, IrOutputFormat, IrReasoningReplay, IrRequest, IrRole, IrThinkingMode,
         IrThinkingRequest, IrTool, IrToolArguments, IrToolCallKind, IrToolChoice, IrToolKind,
         IrToolResultContent, IrToolSelector, RequestOptions, TOOL_ERROR_PREFIX,
-        sanitize_chat_tool_id,
+        sanitize_chat_tool_id, tool_history::ToolHistory,
     },
 };
 /// Reserve valid IDs before aliasing so even a later explicit call cannot
@@ -58,6 +58,7 @@ fn shorten_chat_history_ids(items: &mut [IrInputItem]) {
 pub(crate) fn encode_request(
     mut ir: IrRequest,
     options: &RequestOptions,
+    history: &mut ToolHistory,
 ) -> Result<responses::Request> {
     if ir.source == Dialect::OpenAiChatCompletions {
         shorten_chat_history_ids(&mut ir.items);
@@ -98,7 +99,7 @@ pub(crate) fn encode_request(
                 source_path,
             } = item
             {
-                let mut msg_parts = encode_message_parts(parts, false);
+                let mut msg_parts = encode_message_parts(parts, false, history);
                 msg_parts.append(&mut pending_tool_media);
                 if !msg_parts.is_empty() {
                     input_items.push(Item::Known(KnownItem::Message {
@@ -127,6 +128,7 @@ pub(crate) fn encode_request(
                 ..
             } => {
                 let role_str = match role {
+                    IrRole::Tool => continue,
                     IrRole::User | IrRole::Other => "user",
                     IrRole::Assistant => "assistant",
                     IrRole::System => "system",
@@ -186,7 +188,8 @@ pub(crate) fn encode_request(
                         }));
                     }
                 } else {
-                    let encoded_parts = encode_message_parts(parts, role == IrRole::Assistant);
+                    let is_assistant = role == IrRole::Assistant;
+                    let encoded_parts = encode_message_parts(parts, is_assistant, history);
                     if !encoded_parts.is_empty() {
                         input_items.push(Item::Known(KnownItem::Message {
                             role: role_str.to_owned(),
@@ -284,11 +287,12 @@ pub(crate) fn encode_request(
                                     }
                                 }
                                 IrContentPart::Media(media) => {
-                                    if let Some(encoded) = encode_responses_media(media) {
-                                        media_parts.push(encoded);
-                                    }
+                                    let encoded = encode_responses_media(media);
+                                    media_parts.extend(history.if_supported(encoded));
                                 }
-                                _ => {}
+                                IrContentPart::Unsupported { .. } => {
+                                    history.unsupported_content += 1;
+                                }
                             }
                         }
                         let mut joined = if text_parts.len() == 1 {
@@ -345,7 +349,7 @@ pub(crate) fn encode_request(
                     extra: Map::new(),
                 }));
             }
-            IrInputItem::NativeHistory { .. } => {}
+            IrInputItem::NativeHistory { .. } => history.unsupported_content += 1,
         }
     }
     if !pending_tool_media.is_empty() {
@@ -741,7 +745,11 @@ fn encode_output_format(format: IrOutputFormat) -> Option<Value> {
     }
 }
 
-fn encode_message_parts(parts: Vec<IrContentPart>, is_assistant: bool) -> Vec<Value> {
+fn encode_message_parts(
+    parts: Vec<IrContentPart>,
+    is_assistant: bool,
+    history: &mut ToolHistory,
+) -> Vec<Value> {
     let text_type = if is_assistant {
         "output_text"
     } else {
@@ -764,11 +772,9 @@ fn encode_message_parts(parts: Vec<IrContentPart>, is_assistant: bool) -> Vec<Va
                 out.push(Value::Object(block));
             }
             IrContentPart::Media(media) => {
-                if let Some(encoded) = encode_responses_media(media) {
-                    out.push(encoded);
-                }
+                out.extend(history.if_supported(encode_responses_media(media)));
             }
-            IrContentPart::Unsupported { .. } => {}
+            IrContentPart::Unsupported { .. } => history.unsupported_content += 1,
         }
     }
     out

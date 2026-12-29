@@ -1,7 +1,5 @@
 //! Target-capability semantic loss validation over [`super::IrRequest`].
 
-use std::collections::HashSet;
-
 use crate::{
     Dialect, DialectError, Result,
     diagnostics::{ConversionCode, ConversionDiagnostic},
@@ -117,9 +115,8 @@ pub(crate) fn validate_request(
         validate_tool(tool, from, target)?;
     }
 
-    let mut gemini_calls = HashSet::new();
     for item in &ir.items {
-        validate_item(item, from, target, options, &mut gemini_calls)?;
+        validate_item(item, from, target, options)?;
     }
 
     Ok(())
@@ -389,7 +386,6 @@ fn validate_item(
     from: Dialect,
     target: Dialect,
     options: &crate::ir::RequestOptions,
-    gemini_calls: &mut HashSet<String>,
 ) -> Result<()> {
     match item {
         IrInputItem::NativeHistory { kind, source_path } => match kind {
@@ -544,43 +540,17 @@ fn validate_item(
                         ConversionCode::InvalidRequest,
                     ));
                 }
-                if !gemini_calls.insert(call.call_id.clone()) {
-                    return Err(rejected(
-                        from,
-                        target,
-                        format!("{}/call_id", call.source_path),
-                        ConversionCode::UnresolvedHistory,
-                    ));
-                }
             }
             Ok(())
         }
         IrInputItem::ToolResult(result) => {
-            if result.kind == IrToolCallKind::ToolSearch && !result.execution_is_client {
+            if !result.execution_is_client {
                 return Err(rejected(
                     from,
                     target,
                     format!("{}/execution", result.source_path),
                     ConversionCode::UnresolvedHistory,
                 ));
-            }
-            if target == Dialect::GeminiGenerateContent {
-                if result.call_id.is_empty() {
-                    return Err(rejected(
-                        from,
-                        target,
-                        format!("{}/call_id", result.source_path),
-                        ConversionCode::InvalidRequest,
-                    ));
-                }
-                if !gemini_calls.remove(result.call_id.as_str()) {
-                    return Err(rejected(
-                        from,
-                        target,
-                        format!("{}/call_id", result.source_path),
-                        ConversionCode::UnresolvedHistory,
-                    ));
-                }
             }
             if let IrToolResultContent::Parts { parts, .. } = &result.content {
                 validate_parts(parts, false, false, from, target)?;

@@ -1,21 +1,26 @@
 //! OpenAI Chat Completions request → Neutral IR decoder.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 use serde_json::Value;
 
 use crate::{
     Dialect, DialectError, Result,
     diagnostics::ConversionCode,
-    dialects::chat::{ChatContent, Message, Request},
+    dialects::chat::{ChatContent, Message, Request, part_text},
     ir::{
         IrAllowedToolsMode, IrCallSignature, IrContentPart, IrCustomToolFormat, IrExtraControls,
         IrInputItem, IrMedia, IrMediaKind, IrMediaSource, IrOpenAiControls, IrOutputFormat,
         IrReasoningItem, IrReasoningReplay, IrRequest, IrRole, IrSampling, IrThinkingMode,
         IrThinkingRequest, IrTool, IrToolArguments, IrToolCall, IrToolCallKind, IrToolChoice,
         IrToolKind, IrToolResult, IrToolResultContent, IrToolSelector, IrWebSearch, RequestOptions,
-        TOOL_ERROR_PREFIX, TOOL_SEARCH_PROXY_NAME, tool_history::ToolHistory,
+        TOOL_ERROR_PREFIX, TOOL_SEARCH_PROXY_NAME,
+        tool_history::{CallsByName, OpenCalls, ToolHistory, retransmissions},
     },
+    tools::arguments::argument_text,
 };
 pub(crate) fn decode_request(
     body: crate::translate::RequestInput<'_>,
@@ -44,26 +49,32 @@ pub(crate) fn decode_request(
         })
         .chain(own_ids.values().cloned())
         .collect::<HashSet<_>>();
-    let mut pending_calls = PendingCalls::default();
-    // Tracks unanswered calls from the immediately preceding assistant turn so
-    // anonymous `role: "tool"` messages (omitted/null `tool_call_id`) pair in
-    // declaration order without leaking across later turns.
-    let mut pending_batch = VecDeque::<(String, bool)>::new();
-    // Unanswered `function_call`s by name, grouped by turn. A result only has
-    // the name, so it belongs to the latest turn that waits for one.
-    let mut legacy_calls = HashMap::<String, Vec<(usize, VecDeque<String>)>>::new();
+    // The calls of the message right before, for `role: "tool"` messages
+    // without a `tool_call_id`.
+    let mut open_calls = OpenCalls::default();
+    let mut legacy_calls = CallsByName::default();
     let mut next_legacy_id = 0_u64;
-    let mut turn = 0_usize;
-    let mut tool_history = ToolHistory::default();
+    let results = req.messages.iter().enumerate();
+    let results = results.filter_map(|(msg_idx, message)| {
+        let raw = message.tool_call_id.as_deref()?;
+        let id = own_ids.get(&(msg_idx, None)).map_or(raw, String::as_str);
+        let is_result = message.role == "tool" && !raw.trim().is_empty();
+        is_result.then_some((move || format!("/messages/{msg_idx}"), id, message))
+    });
+    let mut tool_history = ToolHistory {
+        retransmitted: retransmissions(results),
+        ..ToolHistory::default()
+    };
+    let ambiguous = |path: String| replay.unresolved(&path, "tool_call_id");
 
     let mut items = Vec::new();
     for (msg_idx, message) in req.messages.into_iter().enumerate() {
         let msg_path = format!("/messages/{msg_idx}");
         if !matches!(message.role.as_str(), "tool" | "function") {
-            pending_batch.clear();
+            std::mem::take(&mut open_calls).close().map_err(ambiguous)?;
         }
-        if !matches!(message.role.as_str(), "assistant" | "tool" | "function") {
-            turn += 1;
+        if message.role != "assistant" {
+            legacy_calls.end_turn();
         }
         match message.role.as_str() {
             "system" | "developer" => {
@@ -73,7 +84,8 @@ pub(crate) fn decode_request(
                     IrRole::System
                 };
                 if let Some(content) = message.content.as_ref()
-                    && let Some(item) = decode_chat_message(role, content, &msg_path)
+                    && let Some(item) =
+                        decode_chat_message(role, content, &msg_path, &mut tool_history)
                 {
                     items.push(item);
                 }
@@ -114,9 +126,25 @@ pub(crate) fn decode_request(
                     }));
                 }
                 if let Some(content) = message.content.as_ref()
-                    && let Some(item) = decode_chat_message(IrRole::Assistant, content, &msg_path)
+                    && let Some(item) = decode_chat_message(
+                        IrRole::Assistant,
+                        content,
+                        &msg_path,
+                        &mut tool_history,
+                    )
                 {
                     items.push(item);
+                }
+                // Like in a reply, the refusal is what the assistant said.
+                if let Some(Value::String(text)) = message.extra.get("refusal") {
+                    let content = ChatContent::Text(text.clone());
+                    let role = IrRole::Assistant;
+                    items.extend(decode_chat_message(
+                        role,
+                        &content,
+                        &msg_path,
+                        &mut tool_history,
+                    ));
                 }
                 for (call_idx, call) in message.tool_calls.into_iter().enumerate() {
                     let call_path = format!("{msg_path}/tool_calls/{call_idx}");
@@ -132,8 +160,7 @@ pub(crate) fn decode_request(
                         &mut used_call_ids,
                         identity,
                     ) {
-                        pending_calls.add(tc.call_id.clone(), tc.kind);
-                        pending_batch.push_back((tc.call_id.clone(), synthesized));
+                        open_calls.add(tc.call_id.clone(), !synthesized);
                         items.push(IrInputItem::ToolCall(tc));
                     } else {
                         tool_history.malformed_calls += 1;
@@ -152,12 +179,7 @@ pub(crate) fn decode_request(
                         call_id.clone(),
                         format!("{msg_path}/function_call"),
                     ) {
-                        let waiting = legacy_calls.entry(tc.name.clone()).or_default();
-                        match waiting.last_mut().filter(|(made, _)| *made == turn) {
-                            Some((_, ids)) => ids.push_back(call_id.clone()),
-                            None => waiting.push((turn, VecDeque::from([call_id.clone()]))),
-                        }
-                        pending_calls.add(call_id, tc.kind);
+                        legacy_calls.add(&tc.name, call_id).map_err(ambiguous)?;
                         items.push(IrInputItem::ToolCall(tc));
                     } else {
                         tool_history.malformed_calls += 1;
@@ -165,46 +187,32 @@ pub(crate) fn decode_request(
                 }
             }
             "tool" | "function" => {
-                let no_call =
-                    || DialectError::UnexpectedShape("Chat tool result has no unanswered call");
                 let call_id = if message.role == "function" {
                     let name = message.extra.get("name").and_then(Value::as_str);
-                    name.and_then(|name| legacy_calls.get_mut(name))
-                        .and_then(next_answered)
-                        .ok_or_else(no_call)?
+                    let call = name.map(|name| legacy_calls.next(name, &msg_path));
+                    call.transpose().map_err(ambiguous)?.flatten()
                 } else {
                     match message.tool_call_id {
                         Some(raw_id) if !raw_id.trim().is_empty() => {
                             let id = own_ids.remove(&(msg_idx, None)).unwrap_or(raw_id);
-                            if let Some(pos) = pending_batch
-                                .iter()
-                                .position(|(pending_id, _)| pending_id == &id)
-                            {
-                                pending_batch.remove(pos);
-                            }
-                            id
+                            open_calls.remove(&id);
+                            Some(id)
                         }
-                        Some(_) => {
-                            // Explicit empty string only pairs when the upstream
-                            // assistant call itself lacked an ID and received a
-                            // synthesized ID; explicit empty IDs against real
-                            // call IDs still fail closed.
-                            let pos = pending_batch
-                                .iter()
-                                .position(|(_, synthesized)| *synthesized)
-                                .ok_or_else(no_call)?;
-                            pending_batch.remove(pos).ok_or_else(no_call)?.0
-                        }
-                        // Omitted or null `tool_call_id` pairs FIFO with the
-                        // immediately preceding assistant tool-call batch.
-                        None => pending_batch.pop_front().ok_or_else(no_call)?.0,
+                        // An empty ID is that of a call that had none either.
+                        Some(_) => open_calls.next(&msg_path, false),
+                        None => open_calls.next(&msg_path, true),
                     }
                 };
-                let kind = pending_calls.answer(&call_id).ok_or_else(no_call)?;
-                let (content, is_error) = decode_chat_tool_content(message.content, &msg_path);
+                let Some(call_id) = call_id else {
+                    tool_history.unmatched_results += 1;
+                    continue;
+                };
+                let (content, is_error) =
+                    decode_chat_tool_content(message.content, &msg_path, &mut tool_history);
                 items.push(IrInputItem::ToolResult(IrToolResult {
                     call_id,
-                    kind,
+                    // Not stated here. The call tells.
+                    kind: IrToolCallKind::Function,
                     execution_is_client: true,
                     is_error,
                     content,
@@ -214,13 +222,19 @@ pub(crate) fn decode_request(
             }
             _ => {
                 if let Some(content) = message.content
-                    && let Some(item) = decode_chat_user_message(content, msg_path)
+                    && let Some(item) =
+                        decode_chat_user_message(content, msg_path, &mut tool_history)
                 {
                     items.push(item);
                 }
             }
         }
     }
+
+    open_calls
+        .close()
+        .and(legacy_calls.close())
+        .map_err(ambiguous)?;
 
     let mut tools = decode_chat_tools(req.tools.clone(), req.functions);
     let mut has_web_search = tools
@@ -463,23 +477,25 @@ fn decode_chat_response_format(format: Value) -> IrOutputFormat {
     }
 }
 
-fn decode_chat_message(role: IrRole, content: &ChatContent, path: &str) -> Option<IrInputItem> {
+fn decode_chat_message(
+    role: IrRole,
+    content: &ChatContent,
+    path: &str,
+    history: &mut ToolHistory,
+) -> Option<IrInputItem> {
+    if let ChatContent::Parts(parts) = content {
+        let without_text = parts.iter().filter(|part| part_text(part).is_none());
+        history.unsupported_content += without_text.count();
+    }
     if let ChatContent::Parts(parts) = content
-        && parts.iter().any(|part| {
-            part.get("cache_control").is_some()
-                && part
-                    .get("text")
-                    .or_else(|| part.get("input_text"))
-                    .is_some_and(Value::is_string)
-        })
+        && parts
+            .iter()
+            .any(|part| part.get("cache_control").is_some() && part_text(part).is_some())
     {
         let decoded_parts: Vec<IrContentPart> = parts
             .iter()
             .filter_map(|part| {
-                let text = part
-                    .get("text")
-                    .or_else(|| part.get("input_text"))?
-                    .as_str()?;
+                let text = part_text(part)?;
                 let cache_control = part.get("cache_control").cloned();
                 Some(IrContentPart::Text {
                     text: text.to_owned(),
@@ -526,10 +542,11 @@ fn chat_parts_has_non_text(parts: &[Value]) -> bool {
 fn decode_chat_tool_content(
     content: Option<ChatContent>,
     msg_path: &str,
+    history: &mut ToolHistory,
 ) -> (IrToolResultContent, bool) {
     match content {
         Some(ChatContent::Parts(parts)) if chat_parts_has_non_text(&parts) => {
-            let (mut decoded, _) = decode_chat_content_parts(parts, msg_path);
+            let (mut decoded, _) = decode_chat_content_parts(parts, msg_path, history);
             let mut is_error = false;
             if let Some(IrContentPart::Text { text, .. }) = decoded.first_mut()
                 && text.starts_with(TOOL_ERROR_PREFIX)
@@ -572,11 +589,16 @@ fn decode_chat_tool_content(
     }
 }
 
-fn decode_chat_content_parts(parts: Vec<Value>, path: &str) -> (Vec<IrContentPart>, bool) {
+fn decode_chat_content_parts(
+    parts: Vec<Value>,
+    path: &str,
+    history: &mut ToolHistory,
+) -> (Vec<IrContentPart>, bool) {
     let mut decoded = Vec::with_capacity(parts.len());
     let mut has_cache_control = false;
     for (idx, part) in parts.into_iter().enumerate() {
         if !part.is_object() {
+            history.unsupported_content += 1;
             continue;
         }
         if part.get("cache_control").is_some() {
@@ -614,27 +636,23 @@ fn decode_chat_content_parts(parts: Vec<Value>, path: &str) -> (Vec<IrContentPar
                 }
             }
             Some("image_url" | "input_image") => {
-                let Some(image_url) = object.remove("image_url") else {
-                    continue;
-                };
-                let (url, nested_detail) = match image_url {
-                    Value::String(url) => (url, None),
-                    Value::Object(mut obj) => {
-                        let Some(Value::String(url)) = obj.remove("url") else {
-                            continue;
-                        };
-                        let detail = match obj.remove("detail") {
-                            Some(Value::String(detail)) => Some(detail),
+                let (url, nested_detail) = match object.remove("image_url") {
+                    Some(Value::String(url)) => (Some(url), None),
+                    Some(Value::Object(mut image)) => {
+                        let mut field = |name| match image.remove(name) {
+                            Some(Value::String(text)) => Some(text),
                             _ => None,
                         };
-                        (url, detail)
+                        (field("url"), field("detail"))
                     }
-                    _ => continue,
+                    _ => (None, None),
                 };
-                let source = crate::dialects::responses::codec::decode_media_uri_owned(url);
-                if matches!(source, IrMediaSource::Invalid { .. }) {
+                let source = url.map(crate::dialects::responses::codec::decode_media_uri_owned);
+                let is_valid =
+                    |source: &IrMediaSource| !matches!(source, IrMediaSource::Invalid { .. });
+                let Some(source) = history.if_supported(source.filter(is_valid)) else {
                     continue;
-                }
+                };
                 let detail = match object.remove("detail") {
                     Some(Value::String(detail)) => Some(detail),
                     _ => nested_detail,
@@ -656,7 +674,11 @@ fn decode_chat_content_parts(parts: Vec<Value>, path: &str) -> (Vec<IrContentPar
     (decoded, has_cache_control)
 }
 
-fn decode_chat_user_message(content: ChatContent, path: String) -> Option<IrInputItem> {
+fn decode_chat_user_message(
+    content: ChatContent,
+    path: String,
+    history: &mut ToolHistory,
+) -> Option<IrInputItem> {
     match content {
         ChatContent::Text(text) if !text.is_empty() => Some(IrInputItem::Message {
             role: IrRole::User,
@@ -670,7 +692,7 @@ fn decode_chat_user_message(content: ChatContent, path: String) -> Option<IrInpu
         }),
         ChatContent::Text(_) => None,
         ChatContent::Parts(parts) => {
-            let (decoded, has_cache_control) = decode_chat_content_parts(parts, &path);
+            let (decoded, has_cache_control) = decode_chat_content_parts(parts, &path, history);
             if decoded.is_empty() {
                 return None;
             }
@@ -682,22 +704,6 @@ fn decode_chat_user_message(content: ChatContent, path: String) -> Option<IrInpu
                 source_path: path,
             })
         }
-    }
-}
-
-/// Calls without a result. Several can have the same ID, and
-/// [`separate_repeated_calls`](crate::ir::separate_repeated_calls) then finds
-/// out which one a result belongs to.
-#[derive(Default)]
-struct PendingCalls(HashMap<String, Vec<IrToolCallKind>>);
-
-impl PendingCalls {
-    fn add(&mut self, id: String, kind: IrToolCallKind) {
-        self.0.entry(id).or_default().push(kind);
-    }
-
-    fn answer(&mut self, id: &str) -> Option<IrToolCallKind> {
-        self.0.get_mut(id)?.pop()
     }
 }
 
@@ -856,7 +862,8 @@ fn decode_chat_tool_call(
         .map(|_| format!("{path}/extra_content/google/thought_signature"));
     if obj.get("type").and_then(Value::as_str) == Some("custom") {
         let custom = obj.get("custom").and_then(Value::as_object).unwrap_or(obj);
-        let name = custom.get("name").and_then(Value::as_str)?.to_owned();
+        let name = custom.get("name").and_then(Value::as_str);
+        let name = name.unwrap_or_default().to_owned();
         let input = custom
             .get("input")
             .and_then(Value::as_str)
@@ -892,13 +899,11 @@ fn decode_chat_tool_call(
             synthesized,
         ));
     }
-    let function = obj.get("function").and_then(Value::as_object)?;
-    let name = function.get("name").and_then(Value::as_str)?.to_owned();
-    let arguments = function
-        .get("arguments")
-        .and_then(Value::as_str)
-        .unwrap_or("{}")
-        .to_owned();
+    let function = obj.get("function");
+    let field = |name| function.and_then(|function| function.get(name));
+    let name = field("name").and_then(Value::as_str);
+    let name = name.unwrap_or_default().to_owned();
+    let arguments = argument_text(field("arguments")).map_or_else(|| "{}".into(), Cow::into_owned);
     let (call_id, synthesized) = match explicit_id {
         Some(id) => (id, false),
         None => (
@@ -976,24 +981,12 @@ fn deterministic_chat_call_id(
     unreachable!("u64 suffix space cannot be exhausted")
 }
 
-/// The first unanswered call of the latest turn that has one.
-fn next_answered(waiting: &mut Vec<(usize, VecDeque<String>)>) -> Option<String> {
-    let (_, ids) = waiting.last_mut()?;
-    let id = ids.pop_front();
-    if ids.is_empty() {
-        waiting.pop();
-    }
-    id
-}
-
 fn decode_legacy_function_call(call: Value, call_id: String, path: String) -> Option<IrToolCall> {
     let obj = call.as_object()?;
-    let name = obj.get("name").and_then(Value::as_str)?.to_owned();
-    let arguments = obj
-        .get("arguments")
-        .and_then(Value::as_str)
-        .unwrap_or("{}")
-        .to_owned();
+    let name = obj.get("name").and_then(Value::as_str);
+    let name = name.unwrap_or_default().to_owned();
+    let arguments =
+        argument_text(obj.get("arguments")).map_or_else(|| "{}".into(), Cow::into_owned);
     Some(IrToolCall {
         call_id,
         name,

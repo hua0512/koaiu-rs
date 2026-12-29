@@ -1,11 +1,24 @@
 //! Tool-argument rules shared by JSON and SSE conversions.
 
+use std::borrow::Cow;
+
 use serde_json::Value;
 
 use crate::{DialectError, Result, ir::IrOutputToolCall};
 
 /// Status of a call that the reply ended before its arguments were complete.
 pub(crate) const INCOMPLETE: &str = "incomplete";
+
+/// The text of arguments. Some clients and upstreams give the object itself
+/// instead of its text. An empty one says that there are no arguments, like
+/// the text `{}`. `None` says nothing.
+pub(crate) fn argument_text(arguments: Option<&Value>) -> Option<Cow<'_, str>> {
+    match arguments? {
+        Value::Null => None,
+        Value::String(text) => Some(Cow::Borrowed(text)),
+        value => Some(Cow::Owned(value.to_string())),
+    }
+}
 
 /// Whether the text is not yet a complete JSON value. Only a reply that
 /// stopped early makes this normal. It is malformed output otherwise.

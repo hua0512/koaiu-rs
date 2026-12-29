@@ -3,14 +3,14 @@
 //! cross-dialect tool call ID sanitizers.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::Arc,
 };
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{IrInputItem, IrRole};
+use super::{IrInputItem, tool_history::history_call_ids};
 use crate::error::{DialectError, Result};
 
 pub(crate) const CUSTOM_TOOL_INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"input":{"type":"string","description":"The raw input for this tool, passed through verbatim."}},"required":["input"]}"#;
@@ -162,87 +162,6 @@ impl CallIds {
         let is_old = self.history.as_ref().is_some_and(|ids| ids.contains(id));
         !is_old && self.used.insert(id.to_owned())
     }
-}
-
-/// Give a call that repeats an earlier ID one of its own, together with its
-/// results. An encoder can then link by ID alone. Clients keep histories with
-/// such IDs, because some upstreams use the same ones in every reply.
-///
-/// A result belongs to the latest turn that waits for its ID. If that turn has
-/// two calls with this ID, nothing tells which one is meant. The error is the
-/// path of such a result. An empty ID can repeat like any other.
-pub(crate) fn separate_repeated_calls(
-    items: &mut [IrInputItem],
-) -> std::result::Result<(), String> {
-    struct Repeated {
-        latest: String,
-        /// Calls without a result, each with its turn.
-        waiting: Vec<(usize, String)>,
-    }
-
-    let mut seen = HashSet::new();
-    let mut calls = items.iter().filter_map(|item| match item {
-        IrInputItem::ToolCall(call) => Some(&call.call_id),
-        _ => None,
-    });
-    if calls.all(|id| seen.insert(id)) {
-        return Ok(());
-    }
-
-    let mut ids = CallIds::besides(history_call_ids(items).collect());
-    let mut calls = HashMap::<String, Repeated>::new();
-    let mut turn = 0;
-    let mut is_answering = false;
-    for item in items {
-        match item {
-            IrInputItem::ToolCall(call) => {
-                if std::mem::take(&mut is_answering) {
-                    turn += 1;
-                }
-                match calls.entry(call.call_id.clone()) {
-                    Entry::Vacant(first) => {
-                        first.insert(Repeated {
-                            latest: call.call_id.clone(),
-                            waiting: vec![(turn, call.call_id.clone())],
-                        });
-                    }
-                    Entry::Occupied(mut earlier) => {
-                        call.call_id = ids.fresh();
-                        let earlier = earlier.get_mut();
-                        earlier.latest.clone_from(&call.call_id);
-                        earlier.waiting.push((turn, call.call_id.clone()));
-                    }
-                }
-            }
-            IrInputItem::ToolResult(result) => {
-                is_answering = true;
-                let Some(call) = calls.get_mut(&result.call_id) else {
-                    continue;
-                };
-                let answered = call.waiting.pop();
-                if let (Some((turn, _)), Some((other, _))) = (&answered, call.waiting.last())
-                    && turn == other
-                {
-                    return Err(result.source_path.clone());
-                }
-                result.call_id = answered.map_or_else(|| call.latest.clone(), |(_, id)| id);
-            }
-            IrInputItem::Message { role, .. } if *role != IrRole::Assistant => {
-                is_answering = true;
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-/// The IDs of all calls and results.
-fn history_call_ids(items: &[IrInputItem]) -> impl Iterator<Item = String> {
-    items.iter().filter_map(|item| match item {
-        IrInputItem::ToolCall(call) => Some(call.call_id.clone()),
-        IrInputItem::ToolResult(result) => Some(result.call_id.clone()),
-        _ => None,
-    })
 }
 
 #[derive(Clone, Default)]

@@ -24,7 +24,6 @@ pub(crate) use return_context::{
     ARGUMENT_WRAPPER_PROPERTY, CUSTOM_TOOL_INPUT_SCHEMA, TOOL_SEARCH_PROXY_NAME,
     TOOL_SEARCH_PROXY_SCHEMA, extract_custom_tool_call_input, flatten_namespace_tool_name,
     restored_tool_output_item, sanitize_anthropic_tool_id, sanitize_chat_tool_id,
-    separate_repeated_calls,
 };
 pub(crate) use return_context::{CallIds, RestoredResponsesTool, ReturnContext};
 
@@ -314,6 +313,8 @@ pub(crate) enum IrRole {
     Assistant,
     System,
     Developer,
+    /// Output of a tool in a message, without the ID of a call.
+    Tool,
     /// Unrecognized role preserved for target-level rejection (e.g. Gemini).
     Other,
 }
@@ -564,6 +565,18 @@ pub(crate) enum IrToolArguments {
     JsonString(String),
     JsonValue(Value),
     RawText(String),
+}
+
+impl IrToolArguments {
+    /// The object for a format that needs one, after
+    /// [`tool_history::ToolHistory::settle`].
+    pub(crate) fn into_object(self) -> crate::Result<Value> {
+        match self {
+            Self::JsonString(text) => crate::tools::arguments::completed_object(&text),
+            Self::JsonValue(value) => Ok(value),
+            Self::RawText(text) => Ok(serde_json::json!({ "input": text })),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

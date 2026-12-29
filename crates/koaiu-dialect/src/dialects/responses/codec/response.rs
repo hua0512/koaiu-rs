@@ -14,7 +14,7 @@ use crate::{
         IrReasoningReplay, IrResponse, IrStopReason, IrTerminalError, IrUsage, IrWebSearchHit,
         TOOL_SEARCH_PROXY_NAME, restored_tool_output_item,
     },
-    tools::arguments::{INCOMPLETE, is_unfinished},
+    tools::arguments::{INCOMPLETE, argument_text, is_unfinished},
     translate::ResponseTranslator,
     usage::{self, CacheWriteTiers, Readings},
 };
@@ -190,11 +190,12 @@ pub(crate) fn decode_response(
                     }));
                     continue;
                 }
-                // The known item requires a `call_id`.
+                // The known item requires a `call_id`, and arguments as text.
                 if raw_type == Some("function_call") {
                     has_tool_call = true;
                     let text = |name: &str| raw.get(name).and_then(Value::as_str);
-                    let arguments = text("arguments").unwrap_or_default().to_owned();
+                    let arguments = argument_text(raw.get("arguments"));
+                    let arguments = arguments.unwrap_or_default().into_owned();
                     let status = text("status").map(str::to_owned).or_else(|| {
                         (stops_early && is_unfinished(&arguments)).then(|| INCOMPLETE.to_owned())
                     });

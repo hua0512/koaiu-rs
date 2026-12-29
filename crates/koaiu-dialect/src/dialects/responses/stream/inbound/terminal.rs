@@ -11,7 +11,7 @@ use crate::{
         terminal::ResponsesTerminalKind,
     },
     ir::{IrReasoningReplay, IrStopReason, TOOL_SEARCH_PROXY_NAME, stream::IrStreamEvent},
-    tools::arguments::{INCOMPLETE, is_unfinished},
+    tools::arguments::{INCOMPLETE, argument_text, is_unfinished},
     translate::MAX_SSE_EVENT_BYTES,
 };
 
@@ -24,18 +24,17 @@ fn call_arguments(item: &Value) -> Cow<'_, str> {
     if let Some(input) = item.get("input").and_then(Value::as_str) {
         return custom_arguments(item, input).into();
     }
-    item.get("arguments")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .into()
+    argument_text(item.get("arguments")).unwrap_or_default()
 }
 
-/// Whether the reply ended inside this call.
-fn is_cut_off(item: &Value) -> bool {
+/// Whether the reply ended inside this call. If the call has no status, only
+/// the end of the reply can tell.
+fn is_cut_off(item: &Value, reply_is_cut_short: bool) -> bool {
+    let status = item.get("status").and_then(Value::as_str);
     matches!(
         item.get("type").and_then(Value::as_str),
         Some("function_call" | "custom_tool_call")
-    ) && item.get("status").and_then(Value::as_str) == Some(INCOMPLETE)
+    ) && status.map_or(reply_is_cut_short, |status| status == INCOMPLETE)
         && is_unfinished(&call_arguments(item))
 }
 
@@ -66,12 +65,12 @@ impl ResponsesStreamIn {
             return out;
         }
 
-        if is_cut_off(item) {
+        if is_cut_off(item, false) {
             out.extend(self.on_args_cut_off(slot, &call_arguments(item)));
             return out;
         }
-        if let Some(arguments) = item.get("arguments").and_then(Value::as_str) {
-            out.extend(self.handle_args_done(slot, arguments, true));
+        if let Some(arguments) = self.final_arguments(slot, item.get("arguments")) {
+            out.extend(self.handle_args_done(slot, &arguments, true));
             if self.terminal_emitted {
                 return out;
             }
@@ -382,11 +381,8 @@ impl ResponsesStreamIn {
                                     .and_then(Value::as_str)
                                     .unwrap_or_default()
                                     .to_owned();
-                                let args = item
-                                    .get("arguments")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default()
-                                    .to_owned();
+                                let args = argument_text(item.get("arguments"));
+                                let args = args.unwrap_or_default().into_owned();
                                 if let Err(msg) = self.charge_arguments_bytes(args.len()) {
                                     return self.fail("malformed_tool_arguments", msg);
                                 }
@@ -416,7 +412,7 @@ impl ResponsesStreamIn {
                                     name,
                                     thought_signature,
                                 });
-                                if is_cut_off(item) {
+                                if is_cut_off(item, is_cut_short) {
                                     out.push(IrStreamEvent::ToolCallArgsDelta {
                                         slot,
                                         delta: args,
@@ -429,15 +425,14 @@ impl ResponsesStreamIn {
                                         close_item: true,
                                     });
                                 }
-                            } else if is_cut_off(item) {
+                            } else if is_cut_off(item, is_cut_short) {
                                 out.extend(self.on_args_cut_off(slot, &call_arguments(item)));
-                            } else if let Some(args) = item
-                                .get("arguments")
-                                .and_then(Value::as_str)
+                            } else if let Some(args) = self
+                                .final_arguments(slot, item.get("arguments"))
                                 .filter(|args| !args.is_empty())
                                 && self.slots.get(&slot).is_some_and(|state| !state.closed)
                             {
-                                out.extend(self.handle_args_done(slot, args, true));
+                                out.extend(self.handle_args_done(slot, &args, true));
                             }
                             if self.terminal_emitted {
                                 return out;
@@ -514,7 +509,7 @@ impl ResponsesStreamIn {
                                     slot,
                                     delta: wrapped.clone(),
                                 });
-                                out.push(if is_cut_off(item) {
+                                out.push(if is_cut_off(item, is_cut_short) {
                                     IrStreamEvent::ToolCallIncomplete { slot }
                                 } else {
                                     IrStreamEvent::ToolCallDone {

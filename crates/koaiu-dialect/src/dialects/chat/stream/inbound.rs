@@ -3,7 +3,7 @@
 use std::{borrow::Cow, collections::BTreeMap};
 
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::{
     Dialect, DialectError, Result,
@@ -24,7 +24,7 @@ use crate::{
         },
     },
     sse::SseEvent,
-    tools::arguments::is_unfinished,
+    tools::arguments::{argument_text, is_unfinished},
     translate::MAX_SSE_EVENT_BYTES,
     usage::{self, Readings},
 };
@@ -723,10 +723,15 @@ impl ChatStreamIn {
                 })
             })
             .unwrap_or_default();
-        let delta = payload
-            .get(if is_custom { "input" } else { "arguments" })
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+        let delta = if is_custom {
+            payload.get("input").and_then(Value::as_str).map(Into::into)
+        } else {
+            // A call can start with an empty object before its arguments come.
+            let arguments = payload.get("arguments");
+            let is_start = |value: &&Value| value.as_object().is_some_and(Map::is_empty);
+            argument_text(arguments.filter(|value| !is_start(value)))
+        };
+        let delta: Cow<'_, str> = delta.unwrap_or_default();
         self.charge_bytes(name.len().saturating_add(delta.len()))?;
 
         if is_new {
@@ -756,13 +761,13 @@ impl ChatStreamIn {
             id.clone_into(&mut call.id);
         }
         call.name.push_str(name);
-        call.arguments.push_str(delta);
+        call.arguments.push_str(&delta);
         if !call.announced {
             call.announce(false, out);
         } else if !delta.is_empty() && !call.is_custom {
             out.push(IrStreamEvent::ToolCallArgsDelta {
                 slot: call.slot,
-                delta: delta.to_owned(),
+                delta: delta.into_owned(),
             });
         }
         Ok(())

@@ -9,7 +9,9 @@ use crate::{
     ir::{
         IrContentPart, IrInputItem, IrMedia, IrMediaKind, IrMediaSource, IrNativeHistoryKind,
         IrReasoningItem, IrRole, IrToolArguments, IrToolCall, IrToolCallKind, IrToolResult,
-        IrToolResultContent, tool_history::ToolHistory, value_nonempty as nonempty,
+        IrToolResultContent,
+        tool_history::{ToolHistory, retransmissions},
+        value_nonempty as nonempty,
     },
 };
 pub(super) fn decode_messages(
@@ -17,6 +19,22 @@ pub(super) fn decode_messages(
     config_effort_override: &mut Option<String>,
     history: &mut ToolHistory,
 ) -> Result<Vec<IrInputItem>> {
+    let results = messages.iter().enumerate().flat_map(|(msg_idx, message)| {
+        let blocks = match &message.content {
+            anthropic::Content::Text(_) => &[][..],
+            anthropic::Content::Blocks(blocks) => blocks,
+        };
+        let blocks = blocks.iter().enumerate();
+        blocks.filter_map(move |(blk_idx, block)| match block {
+            ContentBlock::Known(KnownBlock::ToolResult { tool_use_id, .. }) => Some((
+                move || format!("/messages/{msg_idx}/content/{blk_idx}"),
+                tool_use_id.as_str(),
+                block,
+            )),
+            _ => None,
+        })
+    });
+    history.retransmitted = retransmissions(results);
     let mut items = Vec::new();
     for (msg_idx, message) in messages.into_iter().enumerate() {
         let msg_path = format!("/messages/{msg_idx}");
@@ -29,18 +47,25 @@ pub(super) fn decode_messages(
         };
         history.unmatched_results += blocks.iter().filter(is_unmatched).count();
         if message.role == "user" {
-            decode_user_blocks(blocks, &msg_path, &mut items, config_effort_override)?;
+            decode_user_blocks(
+                blocks,
+                &msg_path,
+                &mut items,
+                config_effort_override,
+                history,
+            )?;
         } else if message.role == "assistant" {
-            decode_assistant_blocks(blocks, &msg_path, &mut items);
+            decode_assistant_blocks(blocks, &msg_path, &mut items, history);
         } else {
             let role = match message.role.as_str() {
                 "system" => IrRole::System,
                 "developer" => IrRole::Developer,
+                "tool" | "function" => IrRole::Tool,
                 _ => IrRole::Other,
             };
             for (blk_idx, block) in blocks.into_iter().enumerate() {
                 let blk_path = format!("{msg_path}/content/{blk_idx}");
-                if let Some(item) = decode_fallback_block(role, block, blk_path) {
+                if let Some(item) = decode_fallback_block(role, block, blk_path, history) {
                     items.push(item);
                 }
             }
@@ -53,6 +78,7 @@ fn decode_assistant_blocks(
     blocks: Vec<ContentBlock>,
     msg_path: &str,
     items: &mut Vec<IrInputItem>,
+    history: &mut ToolHistory,
 ) {
     let mut text_parts: Vec<IrContentPart> = Vec::new();
     let flush_text = |items: &mut Vec<IrInputItem>, parts: &mut Vec<IrContentPart>| {
@@ -139,6 +165,7 @@ fn decode_assistant_blocks(
                     is_error,
                     cache_control,
                     blk_path,
+                    history,
                 ));
             }
             ContentBlock::Unknown(value) => {
@@ -148,7 +175,7 @@ fn decode_assistant_blocks(
                         kind: native_kind,
                         source_path: format!("{msg_path}/content/{blk_idx}"),
                     });
-                } else if let Some(text) = anthropic_block_text(&value) {
+                } else if let Some(text) = portable_block_text(&value, history) {
                     text_parts.push(IrContentPart::Text {
                         text,
                         cache_control: None,
@@ -165,6 +192,7 @@ fn decode_user_blocks(
     msg_path: &str,
     items: &mut Vec<IrInputItem>,
     config_effort_override: &mut Option<String>,
+    history: &mut ToolHistory,
 ) -> Result<()> {
     let mut parts: Vec<IrContentPart> = Vec::new();
     let mut deferred_items: Vec<IrInputItem> = Vec::new();
@@ -203,6 +231,7 @@ fn decode_user_blocks(
                     is_error,
                     cache_control,
                     blk_path,
+                    history,
                 ));
             }
             ContentBlock::Unknown(value) => {
@@ -226,10 +255,9 @@ fn decode_user_blocks(
                 ) {
                     let blk_path = format!("{msg_path}/content/{blk_idx}");
                     let media_parts = decode_anthropic_media_or_doc_parts(value, &blk_path);
-                    if !media_parts.is_empty() {
-                        parts.extend(media_parts);
-                    }
-                } else if let Some(text) = anthropic_block_text(&value) {
+                    history.unsupported_content += usize::from(media_parts.is_empty());
+                    parts.extend(media_parts);
+                } else if let Some(text) = portable_block_text(&value, history) {
                     parts.push(IrContentPart::Text {
                         text,
                         cache_control: None,
@@ -238,7 +266,7 @@ fn decode_user_blocks(
             }
             other => {
                 let blk_path = format!("{msg_path}/content/{blk_idx}");
-                if let Some(item) = decode_fallback_block(IrRole::User, other, blk_path) {
+                if let Some(item) = decode_fallback_block(IrRole::User, other, blk_path, history) {
                     deferred_items.push(item);
                 }
             }
@@ -258,7 +286,12 @@ fn decode_user_blocks(
     Ok(())
 }
 
-fn decode_fallback_block(role: IrRole, block: ContentBlock, path: String) -> Option<IrInputItem> {
+fn decode_fallback_block(
+    role: IrRole,
+    block: ContentBlock,
+    path: String,
+    history: &mut ToolHistory,
+) -> Option<IrInputItem> {
     match block {
         ContentBlock::Known(KnownBlock::Text { text, .. }) => Some(IrInputItem::Message {
             role,
@@ -318,6 +351,7 @@ fn decode_fallback_block(role: IrRole, block: ContentBlock, path: String) -> Opt
                 is_error,
                 cache_control,
                 path,
+                history,
             ))
         }
         ContentBlock::Unknown(value) => {
@@ -327,7 +361,7 @@ fn decode_fallback_block(role: IrRole, block: ContentBlock, path: String) -> Opt
                     source_path: path,
                 });
             }
-            anthropic_block_text(&value).map(|text| IrInputItem::Message {
+            portable_block_text(&value, history).map(|text| IrInputItem::Message {
                 role,
                 parts: vec![IrContentPart::Text {
                     text,
@@ -347,6 +381,7 @@ fn decode_anthropic_tool_result(
     is_error: Option<bool>,
     cache_control: Option<Value>,
     path: String,
+    history: &mut ToolHistory,
 ) -> IrInputItem {
     let is_error = is_error == Some(true);
     let ir_content = match content {
@@ -360,10 +395,8 @@ fn decode_anthropic_tool_result(
         },
         Some(Value::Array(blocks)) => {
             let mut parts = Vec::new();
+            let unsupported_before = history.unsupported_content;
             for (idx, block) in blocks.into_iter().enumerate() {
-                if !block.is_object() {
-                    continue;
-                }
                 if block.get("type").and_then(Value::as_str) == Some("text") {
                     let Value::Object(mut object) = block else {
                         unreachable!();
@@ -382,8 +415,10 @@ fn decode_anthropic_tool_result(
                     Some("image" | "document")
                 ) {
                     let sub_path = format!("{path}/content/{idx}");
-                    parts.extend(decode_anthropic_media_or_doc_parts(block, &sub_path));
-                } else if let Some(text) = anthropic_block_text(&block) {
+                    let media_parts = decode_anthropic_media_or_doc_parts(block, &sub_path);
+                    history.unsupported_content += usize::from(media_parts.is_empty());
+                    parts.extend(media_parts);
+                } else if let Some(text) = portable_block_text(&block, history) {
                     parts.push(IrContentPart::Text {
                         text,
                         cache_control: None,
@@ -393,7 +428,8 @@ fn decode_anthropic_tool_result(
             IrToolResultContent::Parts {
                 parts,
                 raw_parts: None,
-                empty_placeholder: true,
+                // The tool did return something if a block was left out.
+                empty_placeholder: history.unsupported_content == unsupported_before,
             }
         }
         Some(other) => IrToolResultContent::RawJson(other),
@@ -632,6 +668,15 @@ fn decode_base64_text(data: &str) -> Option<String> {
         .decode(data)
         .ok()?;
     String::from_utf8(bytes).ok()
+}
+
+/// The text of a block, or `None` and a report that it is left out.
+fn portable_block_text(value: &Value, history: &mut ToolHistory) -> Option<String> {
+    match value.get("type").and_then(Value::as_str) {
+        // Counted as a result, or applied as a setting of the request.
+        Some("tool_result" | "tool_addition" | "configuration_update") => None,
+        _ => history.if_supported(anthropic_block_text(value)),
+    }
 }
 
 fn anthropic_block_text(value: &Value) -> Option<String> {

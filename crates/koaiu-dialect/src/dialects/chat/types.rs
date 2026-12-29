@@ -91,15 +91,17 @@ impl ChatContent {
             Self::Text(text) => text.clone(),
             Self::Parts(parts) => parts
                 .iter()
-                .filter_map(|part| {
-                    part.get("text")
-                        .and_then(Value::as_str)
-                        .or_else(|| part.get("input_text").and_then(Value::as_str))
-                })
+                .filter_map(part_text)
                 .collect::<Vec<_>>()
                 .join(""),
         }
     }
+}
+
+/// The text of a content part. That of a refusal has a field of its own.
+pub(crate) fn part_text(part: &Value) -> Option<&str> {
+    let mut fields = ["text", "input_text", "refusal"].iter();
+    fields.find_map(|field| part.get(field)?.as_str())
 }
 
 redacted_debug!(Request, Message, ChatContent);

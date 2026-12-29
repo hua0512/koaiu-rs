@@ -11,7 +11,7 @@ Create a `DialectPair` with the client's format and the upstream format. Call `p
 
 Consume the reply with `json(bytes)` for a complete response or `chunks()` for incremental SSE. `json` returns a `ReplyError` if a body in another format reports a failure, does not say how the reply ended or cannot be converted. It never turns such a body into an answer. For a parsed object use `request_value(value, &options)` and `json_value(value)`. Pass `ResponseOptions::default().with_created_at(seconds)` to `reply.with_options(...)` to supply a timestamp when the upstream omits it. An explicit upstream timestamp takes precedence.
 
-Before sending, `model()` and `is_streaming()` give the effective values, which GenerateContent needs for its URL. `omissions()` lists request controls the upstream format or model did not accept, such as `/seed`. It also counts tool calls and results that were left out, and `repairs()` counts those that were kept in another way. [Broken tool histories](#broken-tool-histories) explains both. All four return `None` for a request that keeps its format, because it passes through uninspected. That means unknown. For a request that changes its format the model is always known.
+Before sending, `model()` and `is_streaming()` give the effective values, which GenerateContent needs for its URL. `omissions()` lists request controls the upstream format or model did not accept, such as `/seed`. It also counts tool calls, results and other content of the history that were left out, and `repairs()` counts calls and results that were kept in another way. [Broken tool histories](#broken-tool-histories) explains both. All four return `None` for a request that keeps its format, because it passes through uninspected. That means unknown. For a request that changes its format the model is always known.
 
 ### When the client gets no answer
 
@@ -84,15 +84,20 @@ For requests that refer to stored Gemini signatures, look up `gemini_signature_k
 
 ### Broken tool histories
 
-A user can go on before a tool has answered, and a client can lose or repeat a result. Messages, Chat Completions and GenerateContent accept no such history. They require one result for every call, directly after it. A request that is converted to one of them is brought into this form, and it reports how:
+A user can go on before a tool has answered, and a client can lose or repeat a result. Messages, Chat Completions and GenerateContent accept no such history. They require one result for every call, directly after it. A converted request is brought into the form that its upstream needs, by the same rules for every client, and it reports how:
 
 | In the history | What the upstream gets | Report |
 | --- | --- | --- |
 | A result comes after another message or a later call | The result, directly after its call | `Repair::MovedResults` |
 | A call has no result | Nothing. With `mark_unanswered_calls`, Messages gets the call and an error result | `Omission::UnansweredCalls` or `Repair::MarkedCalls` |
-| A result has no call before it | Nothing. GenerateContent: refused | `Omission::UnmatchedResults` |
-| A call has several results | Messages the first, Chat Completions the last. GenerateContent: refused | `Omission::RepeatedResults` |
-| The arguments of a call are not JSON | Chat Completions neither the call nor its result. The other two: refused | `Omission::MalformedCalls` and `UnmatchedResults` |
+| The arguments of a call are no JSON object | An object with their text as `invalid_arguments`. Chat Completions gets this only if they are not JSON | `Repair::WrappedArguments` |
+| A call has no name | Neither the call nor its result | `Omission::MalformedCalls` and `UnmatchedResults` |
+| A result has no call before it | Nothing | `Omission::UnmatchedResults` |
+| A result repeats the last one of its call in every detail | The result once | `Omission::RepeatedResults` |
+| A call has two results that differ | Refused | `ConversionCode::UnresolvedHistory` |
+| An item or content part has no form there | Nothing. GenerateContent can refuse the request instead | `Omission::UnsupportedContent` |
+
+Responses has a place for most of this. It gets late results, calls without a result, invalid arguments and results that differ as they are.
 
 ```rust
 use koaiu_dialect::{Dialect, DialectPair, RequestOptions, diagnostics::Repair};
@@ -112,12 +117,13 @@ assert_eq!(sent.repairs(), Some(&[Repair::MarkedCalls(1)][..]));
 
 `mark_unanswered_calls` applies only to requests that are converted to Messages. The error has a fixed text. It says that the conversation has no result for the call and that it is not known whether the tool ran. The tool may have done its work, so this is no reason to run it again.
 
-- A result never answers a later call. One without a call is not sent as text either, because nobody asked for what it says.
+- A result never answers a later call. One without a call is not sent as text either, because nobody asked for what it says. The same holds for a message with the role of a tool that names no call.
+- Two results differ if anything in them does, also an image, an error flag or a field that the upstream has no place for. Nothing tells which one is right, so the choice is yours.
+- A request is refused if a result could belong to several calls. That is so if two calls of one turn have its ID, or if an earlier call with this ID still waits after the latest one got its result. In a Responses request, an empty ID is one that can repeat.
+- A call whose signature the upstream can check is left out only with `omit_unusable_signatures`. It never gets other arguments, because the signature would not fit them. Such a request is refused.
 - The reports contain counts and no names, IDs or contents. Each converted request has its own, so an attempt with another upstream starts again from the client's bytes.
-- `Some(&[])` means that nothing was left out or repaired. Responses accepts all of the histories above, so they are sent there as they are.
-- A call without a name and a result without an ID cannot be read. They count as `MalformedCalls` and `UnmatchedResults` for every upstream.
+- `Some(&[])` means that nothing was left out or repaired.
 - After a repair or an omission, the last message can be one of the assistant. Check this if your upstream needs one of the user there.
-- Two calls of one turn with the same ID and a result for it are refused for every upstream. In a Responses request, an empty ID is one that can repeat. A result from a Chat Completions client that matches no open call is refused as well.
 
 ### Models that the name does not describe
 
@@ -222,8 +228,8 @@ Other identifiers, including speech, transcription, realtime, video and standalo
 - Page visits of a Responses reply have no form elsewhere. Chat clients do not get them. Messages and GenerateContent clients get text such as `[Opened web page: ...]`, which can break an answer in a requested JSON format.
 - A search in a Responses history is sent to other formats as text with its query and sources, like a Messages search without encrypted results. Page visits in a history are rejected, because only the provider knows what the model read.
 - Each call of a conversation has its own ID. A call keeps the one it comes with. If it has none, or another call has the same, it becomes the first free name of `call_0`, `call_1` and so on. GenerateContent can leave IDs out, the old Chat field `function_call` has no place for one, and some servers count from zero in every reply. The names depend only on the request and the order of the calls, so whole, streamed and bridged replies agree. Turns that the client leaves out of the request cannot be considered. A Messages reply in which a call has no ID, or two have the same, is refused, because that format requires them.
-- The same holds for a history that has one ID in several turns. A result belongs to the latest turn that waits for its ID. If two calls of that turn share the ID, the request is refused.
-- Chat clients that send `functions` get calls in `tool_calls`, not in `function_call`. In their history, a `role: "function"` message has only a name. It answers the latest turn that waits for this function, in the order of the calls.
+- The same holds for a history that has one ID in several turns. A result belongs to the latest call with its ID.
+- Chat clients that send `functions` get calls in `tool_calls`, not in `function_call`. In their history, a `role: "function"` message has only a name. It answers the latest turn that called this function, in the order of the calls. The same holds for GenerateContent results without an ID. If such a turn has more calls than results, the request is refused, because nothing tells which call has none.
 - A GenerateContent stream reports searches and citations together in its last chunk, up to 1,024 entries and 1 MiB.
 - A Chat stream can return to reasoning after a part of the answer or between calls. Each return becomes a new reasoning item or block at that point. After 128 of them the last one takes the rest. A whole Chat reply has one field for reasoning, so it comes first there.
 - Unrepresentable tool schemas and opaque replay are rejected by default. Choose `permissive_tool_schema` only if dropping unsupported annotations is acceptable. For history, `omit_unusable_signatures` allows loss of native signatures and encrypted state. `strip_foreign_reasoning` additionally permits removal of foreign replay envelopes. The independent reply setting `omit_unrepresentable_replay` permits omission on the return path.

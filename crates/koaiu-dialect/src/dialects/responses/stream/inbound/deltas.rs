@@ -15,6 +15,7 @@ use crate::{
             EmptySeqOrNull, FastDeltaFacts, IrStreamEvent, NonNullU64, OutboundStream, Presence,
         },
     },
+    tools::arguments::argument_text,
     translate::MAX_SSE_EVENT_BYTES,
 };
 
@@ -673,14 +674,29 @@ impl ResponsesStreamIn {
         let Ok(slot) = self.resolve_slot(data) else {
             return Vec::new();
         };
-        let Some(arguments) = data
-            .get("arguments")
-            .or_else(|| data.pointer("/item/arguments"))
-            .and_then(Value::as_str)
-        else {
+        let arguments = data.get("arguments");
+        let arguments = arguments.or_else(|| data.pointer("/item/arguments"));
+        let Some(arguments) = self.final_arguments(slot, arguments) else {
             return Vec::new();
         };
-        self.handle_args_done(slot, arguments, false)
+        self.handle_args_done(slot, &arguments, false)
+    }
+
+    /// The text of the arguments with which a call ends. If that is an object,
+    /// text that was streamed before can have it in another spelling.
+    pub(super) fn final_arguments<'a>(
+        &self,
+        slot: usize,
+        arguments: Option<&'a Value>,
+    ) -> Option<Cow<'a, str>> {
+        let text = argument_text(arguments)?;
+        let streamed = self.slots.get(&slot).map(|state| &state.arguments_buffer);
+        let is_same = |streamed: &&String| {
+            arguments.is_some_and(Value::is_object)
+                && serde_json::from_str::<Value>(streamed).ok().as_ref() == arguments
+        };
+        let streamed = streamed.filter(is_same).cloned();
+        Some(streamed.map_or(text, Cow::Owned))
     }
 
     pub(super) fn on_custom_input_delta(&mut self, data: &Value) -> Vec<IrStreamEvent> {

@@ -11,8 +11,8 @@ use crate::{
     ir::{
         IrContentPart, IrInputItem, IrMedia, IrMediaKind, IrMediaSource, IrOutputFormat,
         IrReasoningReplay, IrRequest, IrRole, IrThinkingMode, IrThinkingRequest, IrToolArguments,
-        IrToolCallKind, IrToolResultContent, ReturnContext, TOOL_ERROR_PREFIX,
-        flatten_namespace_tool_name, sanitize_chat_tool_id,
+        IrToolResultContent, ReturnContext, TOOL_ERROR_PREFIX, flatten_namespace_tool_name,
+        sanitize_chat_tool_id,
         tool_catalog::{LoweredToolKind, ResolvedToolChoice, ToolCatalog},
         tool_history::{ToolCalls, ToolHistory},
     },
@@ -153,20 +153,8 @@ pub(crate) fn encode_request(
                     None => call.name,
                 };
                 let arguments = match call.arguments {
-                    IrToolArguments::JsonString(s) => {
-                        let non_empty = non_empty_arguments(s);
-                        if call.kind == IrToolCallKind::Function
-                            && serde_json::from_str::<Value>(&non_empty).is_err()
-                        {
-                            history.malformed_calls += 1;
-                            continue;
-                        }
-                        non_empty
-                    }
-                    IrToolArguments::JsonValue(v) => v.as_str().map_or_else(
-                        || serde_json::to_string(&v).unwrap_or_else(|_| "{}".to_owned()),
-                        str::to_owned,
-                    ),
+                    IrToolArguments::JsonString(text) => text,
+                    IrToolArguments::JsonValue(value) => value.to_string(),
                     IrToolArguments::RawText(text) => json!({ "input": text }).to_string(),
                 };
                 let chat_call = json!({
@@ -197,22 +185,19 @@ pub(crate) fn encode_request(
             }
             IrInputItem::ToolResult(result) => {
                 let Some((message, reply)) = replies.answer(&result.call_id) else {
-                    history.unmatched_results += 1;
                     continue;
                 };
-                let output_value = tool_result_to_value(result.content, result.is_error);
+                let output_value = tool_result_to_value(result.content, result.is_error, history);
                 let ToolOutputImagePlan {
                     tool_content,
                     image_parts,
                 } = extract_tool_output_images(output_value);
-                // The last result counts, with its own text and images.
-                let previous = reply.replace(ToolReply {
+                *reply = Some(ToolReply {
                     id: sanitize_chat_tool_id(&result.call_id),
                     content: tool_content,
                     images: image_parts,
                     is_moved: messages[message + 1..].iter().any(|m| m.role != "tool"),
                 });
-                history.repeated_results += usize::from(previous.is_some());
                 // The next call starts another message.
                 if messages.last().is_some_and(|last| last.role == "assistant") {
                     messages.push(chat_message("tool", None));
@@ -225,11 +210,12 @@ pub(crate) fn encode_request(
                 ..
             } => {
                 let role_str = match role {
+                    IrRole::Tool => continue,
                     IrRole::Assistant => "assistant",
                     IrRole::System | IrRole::Developer => "system",
                     IrRole::User | IrRole::Other => "user",
                 };
-                let content = encode_chat_content(parts, role_str, was_plain_text);
+                let content = encode_chat_content(parts, role_str, was_plain_text, history);
                 let mut message = chat_message(role_str, Some(content));
                 if role_str == "assistant" {
                     message.reasoning_content = reasoning.for_assistant();
@@ -239,7 +225,7 @@ pub(crate) fn encode_request(
                 }
                 messages.push(message);
             }
-            IrInputItem::NativeHistory { .. } => {}
+            IrInputItem::NativeHistory { .. } => history.unsupported_content += 1,
         }
     }
 
@@ -421,7 +407,11 @@ fn encode_chat_response_format(format: IrOutputFormat) -> Option<Value> {
     }
 }
 
-fn tool_result_to_value(content: IrToolResultContent, is_error: bool) -> Value {
+fn tool_result_to_value(
+    content: IrToolResultContent,
+    is_error: bool,
+    history: &mut ToolHistory,
+) -> Value {
     match content {
         IrToolResultContent::Text {
             text,
@@ -457,11 +447,10 @@ fn tool_result_to_value(content: IrToolResultContent, is_error: bool) -> Value {
                         }
                     }
                     IrContentPart::Media(media) => {
-                        if let Some(encoded) = media_to_responses_like_value(media) {
-                            value_parts.push(encoded);
-                        }
+                        let encoded = media_to_responses_like_value(media);
+                        value_parts.extend(history.if_supported(encoded));
                     }
-                    _ => {}
+                    IrContentPart::Unsupported { .. } => history.unsupported_content += 1,
                 }
             }
             if value_parts
@@ -528,7 +517,76 @@ fn media_to_responses_like_value(media: &IrMedia) -> Option<Value> {
     }
 }
 
-fn encode_chat_content(parts: Vec<IrContentPart>, role: &str, was_plain_text: bool) -> ChatContent {
+fn encode_chat_media(media: &IrMedia) -> Option<Value> {
+    let image = |url: Value, detail: &Option<String>| {
+        let mut image_url = json!({ "url": url });
+        if let Some(detail) = detail {
+            image_url["detail"] = Value::String(detail.clone());
+        }
+        json!({ "type": "image_url", "image_url": image_url })
+    };
+    match (&media.kind, &media.source) {
+        (IrMediaKind::Image { detail }, IrMediaSource::InlineBase64 { media_type, data }) => {
+            let url = format!("data:{media_type};base64,{data}");
+            Some(image(url.into(), detail))
+        }
+        (IrMediaKind::Image { detail }, IrMediaSource::RemoteUrl { url }) if !url.is_empty() => {
+            Some(image(url.as_str().into(), detail))
+        }
+        (IrMediaKind::Audio { format }, IrMediaSource::InlineBase64 { media_type, data })
+            if !data.is_empty() =>
+        {
+            let format = format.clone().or_else(|| {
+                let kind = media_type.strip_prefix("audio/")?;
+                Some(if kind == "mpeg" { "mp3" } else { kind }.to_owned())
+            });
+            Some(json!({
+                "type": "input_audio",
+                "input_audio": {
+                    "data": data,
+                    "format": format.unwrap_or_else(|| "wav".to_owned()),
+                },
+            }))
+        }
+        (IrMediaKind::Document { filename }, source) => {
+            let mut file = Map::new();
+            if let Some(name) = filename {
+                file.insert("filename".to_owned(), Value::String(name.clone()));
+            }
+            match source {
+                IrMediaSource::InlineBase64 { media_type, data } => {
+                    file.insert(
+                        "file_data".to_owned(),
+                        Value::String(format!("data:{media_type};base64,{data}")),
+                    );
+                }
+                IrMediaSource::RemoteUrl { url } => {
+                    file.insert("file_url".to_owned(), Value::String(url.clone()));
+                }
+                IrMediaSource::ProviderFileId { file_id } => {
+                    file.insert("file_id".to_owned(), Value::String(file_id.clone()));
+                }
+                IrMediaSource::Invalid { raw: Some(raw) } => {
+                    for key in ["file_id", "file_data", "file_url", "filename"] {
+                        if let Some(v) = raw.get(key) {
+                            file.insert(key.to_owned(), v.clone());
+                        }
+                    }
+                }
+                IrMediaSource::Invalid { raw: None } => {}
+            }
+            (!file.is_empty()).then(|| json!({ "type": "file", "file": file }))
+        }
+        _ => None,
+    }
+}
+
+fn encode_chat_content(
+    parts: Vec<IrContentPart>,
+    role: &str,
+    was_plain_text: bool,
+    history: &mut ToolHistory,
+) -> ChatContent {
     if was_plain_text
         && parts.len() == 1
         && let IrContentPart::Text { text, .. } = &parts[0]
@@ -537,7 +595,7 @@ fn encode_chat_content(parts: Vec<IrContentPart>, role: &str, was_plain_text: bo
     }
     let mut text_parts = Vec::new();
     let mut chat_parts = Vec::new();
-    let mut has_non_text = false;
+    let mut has_media = false;
 
     for part in parts {
         match part {
@@ -547,97 +605,17 @@ fn encode_chat_content(parts: Vec<IrContentPart>, role: &str, was_plain_text: bo
                     chat_parts.push(json!({ "type": "text", "text": text }));
                 }
             }
-            IrContentPart::Media(media) => match (&media.kind, &media.source) {
-                (
-                    IrMediaKind::Image { detail },
-                    IrMediaSource::InlineBase64 { media_type, data },
-                ) => {
-                    has_non_text = true;
-                    let mut image_url =
-                        json!({ "url": format!("data:{media_type};base64,{data}") });
-                    if let Some(detail) = detail {
-                        image_url["detail"] = Value::String(detail.clone());
-                    }
-                    chat_parts.push(json!({
-                        "type": "image_url",
-                        "image_url": image_url,
-                    }));
-                }
-                (IrMediaKind::Image { detail }, IrMediaSource::RemoteUrl { url }) => {
-                    if !url.is_empty() {
-                        has_non_text = true;
-                        let mut image_url = json!({ "url": url });
-                        if let Some(detail) = detail {
-                            image_url["detail"] = Value::String(detail.clone());
-                        }
-                        chat_parts.push(json!({
-                            "type": "image_url",
-                            "image_url": image_url,
-                        }));
-                    }
-                }
-                (
-                    IrMediaKind::Audio { format },
-                    IrMediaSource::InlineBase64 { media_type, data },
-                ) => {
-                    if !data.is_empty() {
-                        let fmt = format
-                            .clone()
-                            .or_else(|| {
-                                media_type
-                                    .strip_prefix("audio/")
-                                    .map(|s| if s == "mpeg" { "mp3" } else { s }.to_owned())
-                            })
-                            .unwrap_or_else(|| "wav".to_owned());
-                        has_non_text = true;
-                        chat_parts.push(json!({
-                            "type": "input_audio",
-                            "input_audio": {
-                                "data": data,
-                                "format": fmt,
-                            },
-                        }));
-                    }
-                }
-                (IrMediaKind::Document { filename }, source) => {
-                    let mut file = Map::new();
-                    if let Some(name) = filename {
-                        file.insert("filename".to_owned(), Value::String(name.clone()));
-                    }
-                    match source {
-                        IrMediaSource::InlineBase64 { media_type, data } => {
-                            file.insert(
-                                "file_data".to_owned(),
-                                Value::String(format!("data:{media_type};base64,{data}")),
-                            );
-                        }
-                        IrMediaSource::RemoteUrl { url } => {
-                            file.insert("file_url".to_owned(), Value::String(url.clone()));
-                        }
-                        IrMediaSource::ProviderFileId { file_id } => {
-                            file.insert("file_id".to_owned(), Value::String(file_id.clone()));
-                        }
-                        IrMediaSource::Invalid { raw: Some(raw) } => {
-                            for key in ["file_id", "file_data", "file_url", "filename"] {
-                                if let Some(v) = raw.get(key) {
-                                    file.insert(key.to_owned(), v.clone());
-                                }
-                            }
-                        }
-                        IrMediaSource::Invalid { raw: None } => {}
-                    }
-                    if !file.is_empty() {
-                        has_non_text = true;
-                        chat_parts.push(json!({ "type": "file", "file": Value::Object(file) }));
-                    }
-                }
-                _ => {}
-            },
-            _ => {}
+            IrContentPart::Media(media) => {
+                // Only the user can send anything but text.
+                let encoded = encode_chat_media(&media).filter(|_| role == "user");
+                has_media |= encoded.is_some();
+                chat_parts.extend(history.if_supported(encoded));
+            }
+            IrContentPart::Unsupported { .. } => history.unsupported_content += 1,
         }
     }
 
-    if !has_non_text || role != "user" {
+    if !has_media {
         return ChatContent::Text(text_parts.join("\n\n"));
     }
     if chat_parts.is_empty() {
@@ -667,8 +645,7 @@ struct ToolReply {
     is_moved: bool,
 }
 
-/// Put the results of each message directly after it, as this format requires,
-/// and leave out calls without one.
+/// Put the results of each message directly after it, as this format requires.
 fn attach_tool_replies(
     messages: Vec<Message>,
     mut replies: ToolCalls<ToolReply>,
@@ -689,7 +666,6 @@ fn attach_tool_replies(
         let mut images = Vec::new();
         for (call, reply) in calls.into_iter().zip(replies.take(index)) {
             let Some(reply) = reply else {
-                history.unanswered_calls += 1;
                 continue;
             };
             history.moved_results += usize::from(reply.is_moved);

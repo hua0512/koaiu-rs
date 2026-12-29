@@ -1,7 +1,5 @@
 //! Google Gemini `generateContent` request → Neutral IR decoder.
 
-use std::collections::{HashMap, VecDeque};
-
 use serde_json::{Map, Value, json};
 
 use crate::{
@@ -17,7 +15,8 @@ use crate::{
         IrReasoningItem, IrReasoningReplay, IrRequest, IrRole, IrSampling, IrSystemBlock,
         IrThinkingMode, IrThinkingRequest, IrTool, IrToolArguments, IrToolCall, IrToolCallKind,
         IrToolChoice, IrToolKind, IrToolResult, IrToolResultContent, IrToolSelector, IrWebSearch,
-        TOOL_ERROR_PREFIX, tool_history::ToolHistory,
+        TOOL_ERROR_PREFIX,
+        tool_history::{CallsByName, ToolHistory, retransmissions},
     },
 };
 
@@ -63,7 +62,20 @@ pub(crate) fn decode_request(body: crate::translate::RequestInput<'_>) -> Result
         }
     }
 
-    let mut pending_call_ids: HashMap<String, VecDeque<String>> = HashMap::new();
+    let results = req.contents.iter().enumerate().flat_map(|(at, content)| {
+        let parts = content.parts.iter().enumerate();
+        parts.filter_map(move |(index, part)| {
+            let id = part.function_response.as_ref()?.id.as_str();
+            let path = move || format!("/contents/{at}/parts/{index}");
+            (!id.is_empty()).then_some((path, id, part))
+        })
+    });
+    let mut tool_history = ToolHistory {
+        retransmitted: retransmissions(results),
+        ..ToolHistory::default()
+    };
+    let mut calls_by_name = CallsByName::default();
+    let mut ambiguous_result = None;
     let explicit_ids = req.contents.iter().flat_map(|content| &content.parts);
     let explicit_ids = explicit_ids.flat_map(|part| {
         let call = part.function_call.iter().map(|call| &call.id);
@@ -77,8 +89,12 @@ pub(crate) fn decode_request(body: crate::translate::RequestInput<'_>) -> Result
             "" | "user" => IrRole::User,
             "model" | "assistant" => IrRole::Assistant,
             "system" => IrRole::System,
+            "tool" | "function" => IrRole::Tool,
             _ => IrRole::Other,
         };
+        if role != IrRole::Assistant {
+            calls_by_name.end_turn();
+        }
         let mut message_parts: Vec<IrContentPart> = Vec::new();
         let flush_message = |items: &mut Vec<IrInputItem>, parts: &mut Vec<IrContentPart>| {
             if parts.is_empty() {
@@ -109,8 +125,10 @@ pub(crate) fn decode_request(body: crate::translate::RequestInput<'_>) -> Result
                 executable_code,
                 code_execution_result,
                 media_resolution,
-                extra: _,
+                extra,
             } = part;
+            // Some clients end a turn with a part that only has a signature.
+            let is_blank = extra.is_empty();
 
             let sig = thought_signature.filter(|s| !s.is_empty() && s != SKIP_THOUGHT_SIGNATURE);
 
@@ -121,10 +139,9 @@ pub(crate) fn decode_request(body: crate::translate::RequestInput<'_>) -> Result
                 } else {
                     call.id
                 };
-                pending_call_ids
-                    .entry(call.name.clone())
-                    .or_default()
-                    .push_back(call_id.clone());
+                if let Err(path) = calls_by_name.add(&call.name, call_id.clone()) {
+                    ambiguous_result.get_or_insert(path);
+                }
                 let (thought_signature, thought_signature_path) = match sig {
                     Some(s) => (
                         Some(IrCallSignature::Gemini(s)),
@@ -149,23 +166,28 @@ pub(crate) fn decode_request(body: crate::translate::RequestInput<'_>) -> Result
 
             if let Some(resp) = function_response {
                 flush_message(&mut items, &mut message_parts);
-                let call_id = if !resp.id.is_empty() {
-                    if let Some(queue) = pending_call_ids.get_mut(&resp.name)
-                        && let Some(pos) = queue.iter().position(|id| id == &resp.id)
-                    {
-                        queue.remove(pos);
+                let call_id = if resp.id.is_empty() {
+                    match calls_by_name.next(&resp.name, &part_path) {
+                        Ok(Some(id)) => id,
+                        Ok(None) => {
+                            tool_history.unmatched_results += 1;
+                            continue;
+                        }
+                        Err(path) => {
+                            ambiguous_result.get_or_insert(path);
+                            continue;
+                        }
                     }
-                    resp.id
-                } else if let Some(id) = pending_call_ids
-                    .get_mut(&resp.name)
-                    .and_then(VecDeque::pop_front)
-                {
-                    id
                 } else {
-                    call_ids.fresh()
+                    calls_by_name.remove(&resp.name, &resp.id);
+                    resp.id
                 };
-                let (ir_content, is_error) =
-                    decode_gemini_function_response(resp.response, resp.parts, &part_path);
+                let (ir_content, is_error) = decode_gemini_function_response(
+                    resp.response,
+                    resp.parts,
+                    &part_path,
+                    &mut tool_history,
+                );
                 items.push(IrInputItem::ToolResult(IrToolResult {
                     call_id,
                     kind: IrToolCallKind::Function,
@@ -221,6 +243,7 @@ pub(crate) fn decode_request(body: crate::translate::RequestInput<'_>) -> Result
                 let detail = decode_gemini_media_resolution(media_resolution.as_ref());
                 message_parts.push(decode_gemini_file_data(file, detail, part_path.clone()));
             } else {
+                tool_history.unsupported_content += usize::from(!is_blank);
                 continue;
             }
             if let Some(s) = sig {
@@ -303,7 +326,11 @@ pub(crate) fn decode_request(body: crate::translate::RequestInput<'_>) -> Result
             .and_then(|cfg| cfg.function_calling_config.as_ref())
             .map(|cfg| cfg.mode.as_str()),
     )
-    .map(|(path, code)| (path.to_owned(), code));
+    .map(|(path, code)| (path.to_owned(), code))
+    .or_else(|| {
+        let path = ambiguous_result.or(calls_by_name.close().err())?;
+        Some((path, ConversionCode::UnresolvedHistory))
+    });
     let tool_choice = req
         .tool_config
         .and_then(|cfg| cfg.function_calling_config)
@@ -368,7 +395,7 @@ pub(crate) fn decode_request(body: crate::translate::RequestInput<'_>) -> Result
         },
         web_search,
         requested,
-        tool_history: ToolHistory::default(),
+        tool_history,
     })
 }
 
@@ -468,6 +495,7 @@ fn decode_gemini_function_response(
     response: Value,
     nested_parts: Vec<Part>,
     base_path: &str,
+    history: &mut ToolHistory,
 ) -> (IrToolResultContent, bool) {
     let mut parts = Vec::new();
     let mut is_error = false;
@@ -567,6 +595,8 @@ fn decode_gemini_function_response(
         } else if let Some(file) = part.file_data {
             let detail = decode_gemini_media_resolution(part.media_resolution.as_ref());
             parts.push(decode_gemini_file_data(file, detail, p));
+        } else {
+            history.unsupported_content += 1;
         }
     }
 

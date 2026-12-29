@@ -455,6 +455,218 @@ fn deltas_replace_the_input_that_a_tool_block_starts_with() {
     }
 }
 
+/// Some upstreams send the object itself where the format has its text. The
+/// text that was streamed before can have it in another spelling.
+#[test]
+fn arguments_can_arrive_as_an_object() {
+    fn unquote(value: &mut Value) {
+        match value {
+            Value::Array(values) => values.iter_mut().for_each(unquote),
+            Value::Object(fields) => {
+                for (name, value) in fields {
+                    let object = value.as_str().filter(|_| name == "arguments");
+                    let object = object.and_then(|text| serde_json::from_str(text).ok());
+                    match object.filter(Value::is_object) {
+                        Some(object) => *value = object,
+                        None => unquote(value),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let sent = reply(
+        [
+            call("c1", "tides", r#"{ "city": "Paris", "day": 2 }"#),
+            call("c2", "tides", "{}"),
+        ],
+        Stop::Tools,
+    );
+    let shapes = [
+        Shape::Deltas(4),
+        Shape::Deltas(usize::MAX),
+        Shape::Eager,
+        Shape::Late,
+    ];
+    let odd = pairs().filter(|pair| [CHAT, RESPONSES].contains(&pair.upstream));
+    for pair in odd.filter(|pair| pair.client != pair.upstream) {
+        let DialectPair { client, upstream } = pair;
+        let mut body = whole(upstream, &sent);
+        unquote(&mut body);
+        let body = body.to_string();
+        let converted = handler(pair).json(body.clone().into()).unwrap();
+        let seen = read_whole(client, &serde_json::from_slice(&converted).unwrap());
+        assert_eq!(normal(seen), expected(buffered(pair), &sent), "{pair:?}");
+        let stream = handler(pair).sse_from_json(body.as_bytes(), 1 << 20);
+        let seen = normal(read_stream(client, &stream.unwrap()));
+        assert_eq!(seen, expected(synthetic(pair), &sent), "{pair:?}");
+
+        for shape in shapes {
+            let context = format!("{pair:?} {shape:?}");
+            let mut wire = events(upstream, &sent, shape);
+            wire.iter_mut().for_each(unquote);
+            let wire = sse(&wire, Spelling::Plain);
+            let body = collect_all_widths(pair, &wire, AMPLE, &context).reply(&context);
+            let seen = normal(read_whole(client, &body));
+            assert_eq!(seen, expected(collected(pair), &sent), "{context}");
+            let run = convert_all_widths(pair, &wire, &context);
+            assert_eq!(run.error, None, "{context}");
+            let seen = normal(read_stream(client, run.out.as_bytes()));
+            assert_eq!(seen, expected(streamed(pair), &sent), "{context}");
+        }
+    }
+}
+
+/// At the start of a call an empty object only holds the place. At its end it
+/// is the value, and contradicts what was streamed just like the text `{}`.
+#[test]
+fn a_final_empty_object_counts_like_its_text() {
+    let paris = r#"{"city":"Paris"}"#;
+    let item = |arguments: Option<&Value>| {
+        let mut item = json!({"type":"function_call","id":"i0","call_id":"c1","name":"tides"});
+        if let Some(arguments) = arguments {
+            item["arguments"] = arguments.clone();
+        }
+        item
+    };
+    // The final value is in one of three events, or in none.
+    let stream = |start: &Value, streamed: &str, end: Option<(usize, &Value)>| {
+        let last = |place: usize| end.filter(|end| end.0 == place).map(|end| end.1);
+        let call = |event: &str| json!({"type":event,"output_index":0,"item_id":"i0"});
+        let mut wire = vec![json!({"type":"response.created",
+            "response":{"id":"r1","model":"m","status":"in_progress","output":[]}})];
+        let mut added = call("response.output_item.added");
+        added["item"] = item(Some(start));
+        wire.push(added);
+        for piece in streamed.split_inclusive(':') {
+            let mut delta = call("response.function_call_arguments.delta");
+            delta["delta"] = json!(piece);
+            wire.push(delta);
+        }
+        if let Some(value) = last(0) {
+            let mut done = call("response.function_call_arguments.done");
+            done["arguments"] = value.clone();
+            wire.push(done);
+        }
+        if let Some(value) = last(1) {
+            let mut done = call("response.output_item.done");
+            done["item"] = item(Some(value));
+            wire.push(done);
+        }
+        wire.push(json!({"type":"response.completed",
+            "response":{"id":"r1","model":"m","status":"completed","output":[item(last(2))]}}));
+        sse(&wire, Spelling::Plain)
+    };
+    for client in [CHAT, MESSAGES, GEMINI] {
+        let pair = DialectPair {
+            client,
+            upstream: RESPONSES,
+        };
+        for start in [json!(""), json!({}), json!("{}")] {
+            let context = format!("{client:?} {start}");
+            let wire = stream(&start, paris, None);
+            let body = collect_all_widths(pair, &wire, AMPLE, &context).reply(&context);
+            let seen = normal(read_whole(client, &body)).parts;
+            assert_eq!(seen, [call("c1", "tides", paris)], "{context}");
+
+            for (streamed, is_reply) in [(paris, false), ("{}", true), ("", true)] {
+                for place in 0..3 {
+                    let context = format!("{context} {streamed} {place}");
+                    let [text, object] = [json!("{}"), json!({})].map(|end| {
+                        let wire = stream(&start, streamed, Some((place, &end)));
+                        let run = convert_all_widths(pair, &wire, &context);
+                        (collect_all_widths(pair, &wire, AMPLE, &context), run)
+                    });
+                    assert_eq!(object, text, "{context}");
+                    assert_eq!(matches!(object.0, End::Reply(_)), is_reply, "{context}");
+                }
+            }
+        }
+        // Chat Completions has no final value, only the start.
+        let pair = DialectPair {
+            client,
+            upstream: CHAT,
+        };
+        let sent = reply([call("c1", "tides", paris)], Stop::Tools);
+        let mut wire = events(CHAT, &sent, Shape::Deltas(4));
+        let starts = wire.iter_mut().filter_map(|event| {
+            let call = event.pointer_mut("/choices/0/delta/tool_calls/0/function")?;
+            call.get("name").is_some().then_some(call)
+        });
+        let starts: Vec<_> = starts.map(|call| call["arguments"] = json!({})).collect();
+        assert_eq!(starts.len(), 1);
+        if client != CHAT {
+            let wire = sse(&wire, Spelling::Plain);
+            let body = collect_all_widths(pair, &wire, AMPLE, "start").reply("start");
+            let seen = normal(read_whole(client, &body));
+            assert_eq!(seen, expected(collected(pair), &sent));
+        }
+    }
+}
+
+/// A call without arguments, as whole reply and as stream. If the reply was
+/// cut short, only a value shows that there is no more to come.
+#[test]
+fn a_call_without_arguments_is_the_same_in_both_forms() {
+    fn set(value: &mut Value, arguments: Option<&Value>) {
+        match value {
+            Value::Array(values) => values.iter_mut().for_each(|value| set(value, arguments)),
+            Value::Object(fields) if fields.contains_key("arguments") => {
+                // The status is optional, and here only the end can tell.
+                fields.remove("status");
+                match arguments {
+                    Some(arguments) => fields["arguments"] = arguments.clone(),
+                    None => drop(fields.remove("arguments")),
+                }
+            }
+            Value::Object(fields) => fields.values_mut().for_each(|value| set(value, arguments)),
+            _ => {}
+        }
+    }
+    let forms = [
+        (None, false),
+        (Some(Value::Null), false),
+        (Some(json!("")), false),
+        (Some(json!("{}")), true),
+        (Some(json!({})), true),
+    ];
+    let odd = pairs().filter(|pair| [CHAT, RESPONSES].contains(&pair.upstream));
+    for pair in odd.filter(|pair| pair.client != pair.upstream) {
+        let DialectPair { client, upstream } = pair;
+        for stop in [Stop::Tools, Stop::Length] {
+            for (arguments, is_value) in &forms {
+                let context = format!("{pair:?} {stop:?} {arguments:?}");
+                let is_done = stop == Stop::Tools || *is_value;
+                let sent = reply([call("c1", "tides", "{}")], stop);
+                let mut body = whole(upstream, &sent);
+                set(&mut body, arguments.as_ref());
+                let body = handler(pair).json(body.to_string().into()).unwrap();
+                let body = serde_json::from_slice(&body).unwrap();
+                let from_whole = normal(read_whole(client, &body)).parts;
+                let expected = match client {
+                    _ if is_done => vec![call("c1", "tides", "{}")],
+                    CHAT | RESPONSES => vec![call("c1", "tides", "")],
+                    _ => Vec::new(),
+                };
+                assert_eq!(from_whole, expected, "{context}");
+
+                let is_start = arguments.as_ref().is_some_and(Value::is_object);
+                if upstream == CHAT && stop == Stop::Length && is_start {
+                    // In a stream this can be the start of a call that was cut.
+                    continue;
+                }
+                let mut wire = events(upstream, &sent, Shape::Late);
+                let set = |event| set(event, arguments.as_ref());
+                wire.iter_mut().for_each(set);
+                let wire = sse(&wire, Spelling::Plain);
+                let body = collect_all_widths(pair, &wire, AMPLE, &context).reply(&context);
+                let from_stream = normal(read_whole(client, &body)).parts;
+                assert_eq!(from_stream, from_whole, "{context}");
+            }
+        }
+    }
+}
+
 /// Fields that the library does not know, exactly as each provider sends them.
 #[test]
 fn native_bridges_keep_unknown_fields() {

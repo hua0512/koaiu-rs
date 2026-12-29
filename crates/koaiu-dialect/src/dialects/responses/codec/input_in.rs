@@ -14,9 +14,24 @@ use crate::{
         IrToolResult, IrToolResultContent, TOOL_ERROR_PREFIX, TOOL_SEARCH_PROXY_NAME,
         value_nonempty as nonempty,
     },
+    tools::arguments::argument_text,
 };
 
 use super::{reasoning_extra_text, summary_text_opt};
+
+/// The call ID of an item that is a result.
+pub(super) fn result_id(item: &Item) -> Option<&str> {
+    match item {
+        Item::Known(KnownItem::FunctionCallOutput { call_id, .. }) => Some(call_id),
+        Item::Known(_) => None,
+        Item::Unknown(raw) => {
+            let is_result = raw.get("type")?.as_str()?.ends_with("_output");
+            let call_id = raw.get("call_id").and_then(Value::as_str);
+            is_result.then(|| call_id.unwrap_or_default())
+        }
+    }
+}
+
 pub(super) fn decode_input_item(item: Item, path: String) -> Result<Option<IrInputItem>> {
     match item {
         Item::Known(known) => Ok(Some(match known {
@@ -26,6 +41,7 @@ pub(super) fn decode_input_item(item: Item, path: String) -> Result<Option<IrInp
                     "assistant" => IrRole::Assistant,
                     "system" => IrRole::System,
                     "developer" => IrRole::Developer,
+                    "tool" | "function" => IrRole::Tool,
                     _ => IrRole::Other,
                 };
                 match content {
@@ -78,45 +94,60 @@ pub(super) fn decode_input_item(item: Item, path: String) -> Result<Option<IrInp
                 call_id,
                 name,
                 arguments,
-                mut extra,
-            } => {
-                let namespace = remove_string_opt(&mut extra, "namespace");
-                let (thought_signature, thought_signature_path) =
-                    decode_thought_signature(extra.get("thought_signature"), &path);
-                let cache_control = extra.remove("cache_control");
-                IrInputItem::ToolCall(IrToolCall {
-                    call_id,
-                    name,
-                    namespace,
-                    kind: IrToolCallKind::Function,
-                    arguments: IrToolArguments::JsonString(arguments),
-                    execution_is_client: true,
-                    thought_signature,
-                    thought_signature_path,
-                    cache_control,
-                    source_path: path,
-                })
-            }
+                extra,
+            } => decode_function_call(call_id, name, arguments, extra, path),
             KnownItem::FunctionCallOutput {
                 call_id,
                 output,
-                mut extra,
-            } => {
-                let (content, is_error) = decode_tool_output(output, &format!("{path}/output"));
-                let cache_control = extra.remove("cache_control");
-                IrInputItem::ToolResult(IrToolResult {
-                    call_id,
-                    kind: IrToolCallKind::Function,
-                    execution_is_client: true,
-                    is_error,
-                    content,
-                    cache_control,
-                    source_path: path,
-                })
-            }
+                extra,
+            } => decode_function_output(call_id, output, extra, path),
         })),
         Item::Unknown(value) => decode_unknown_input_item(value, path),
     }
+}
+
+fn decode_function_call(
+    call_id: String,
+    name: String,
+    arguments: String,
+    mut extra: serde_json::Map<String, Value>,
+    path: String,
+) -> IrInputItem {
+    let namespace = remove_string_opt(&mut extra, "namespace");
+    let (thought_signature, thought_signature_path) =
+        decode_thought_signature(extra.get("thought_signature"), &path);
+    let cache_control = extra.remove("cache_control");
+    IrInputItem::ToolCall(IrToolCall {
+        call_id,
+        name,
+        namespace,
+        kind: IrToolCallKind::Function,
+        arguments: IrToolArguments::JsonString(arguments),
+        execution_is_client: true,
+        thought_signature,
+        thought_signature_path,
+        cache_control,
+        source_path: path,
+    })
+}
+
+fn decode_function_output(
+    call_id: String,
+    output: Value,
+    mut extra: serde_json::Map<String, Value>,
+    path: String,
+) -> IrInputItem {
+    let (content, is_error) = decode_tool_output(output, &format!("{path}/output"));
+    let cache_control = extra.remove("cache_control");
+    IrInputItem::ToolResult(IrToolResult {
+        call_id,
+        kind: IrToolCallKind::Function,
+        execution_is_client: true,
+        is_error,
+        content,
+        cache_control,
+        source_path: path,
+    })
 }
 
 fn remove_string_opt(object: &mut serde_json::Map<String, Value>, key: &str) -> Option<String> {
@@ -230,6 +261,21 @@ fn decode_unknown_input_item(value: Value, path: String) -> Result<Option<IrInpu
                 was_plain_text: true,
                 source_path: path,
             }))
+        }
+        // Not a known item, because a field is missing or has another type.
+        ResponsesInputItemKind::ToolCall if kind_str == "function_call" => {
+            let call_id = remove_string_opt(&mut object, "call_id").unwrap_or_default();
+            let name = remove_string_opt(&mut object, "name").unwrap_or_default();
+            let arguments = argument_text(object.get("arguments")).unwrap_or_default();
+            let arguments = arguments.into_owned();
+            Ok(Some(decode_function_call(
+                call_id, name, arguments, object, path,
+            )))
+        }
+        ResponsesInputItemKind::ToolOutput if kind_str == "function_call_output" => {
+            let call_id = remove_string_opt(&mut object, "call_id").unwrap_or_default();
+            let output = object.remove("output").unwrap_or(Value::Null);
+            Ok(Some(decode_function_output(call_id, output, object, path)))
         }
         ResponsesInputItemKind::ToolCall if kind_str == "custom_tool_call" => {
             let (thought_signature, thought_signature_path) =
@@ -396,6 +442,7 @@ pub(crate) fn decode_responses_part(part: Value, path: String) -> IrContentPart 
     #[derive(Clone, Copy)]
     enum PartKind {
         Text,
+        Refusal,
         Image,
         File,
         Audio,
@@ -408,6 +455,7 @@ pub(crate) fn decode_responses_part(part: Value, path: String) -> IrContentPart 
     };
     let kind = match object.get("type").and_then(Value::as_str) {
         Some("input_text" | "output_text" | "text") => PartKind::Text,
+        Some("refusal") => PartKind::Refusal,
         Some("input_image" | "image_url") => PartKind::Image,
         Some("input_file" | "file") => PartKind::File,
         Some("input_audio") => PartKind::Audio,
@@ -415,12 +463,13 @@ pub(crate) fn decode_responses_part(part: Value, path: String) -> IrContentPart 
         _ => PartKind::Unsupported,
     };
     match kind {
-        PartKind::Text => {
-            if !object.get("text").is_some_and(Value::is_string) {
+        PartKind::Text | PartKind::Refusal => {
+            let field = match kind {
+                PartKind::Refusal => "refusal",
+                _ => "text",
+            };
+            let Some(text) = remove_string_opt(&mut object, field) else {
                 return IrContentPart::Unsupported { source_path: path };
-            }
-            let Some(Value::String(text)) = object.remove("text") else {
-                unreachable!();
             };
             let cache_control = object.remove("cache_control");
             IrContentPart::Text {

@@ -139,7 +139,7 @@ To run the gateway, clone the repository and use `cargo run` in the `standalone`
 
 ## Limits to know
 
-- The formats differ, so a conversion can lose something. `omissions()` lists request controls that the upstream did not take, and counts tool calls and results that it could not get. Tool schemas, encrypted history and hosted tools that have no equivalent are refused by default. [Fidelity and limits](crates/koaiu-dialect/README.md#fidelity-and-limits) has the details.
+- The formats differ, so a conversion can lose something. `omissions()` lists request controls that the upstream did not take, and counts tool calls, results and content of the history that it could not get. Tool schemas, encrypted history and hosted tools that have no equivalent are refused by default. [Fidelity and limits](crates/koaiu-dialect/README.md#fidelity-and-limits) has the details.
 - If both sides use the same format, the body passes through and is not checked.
 - One SSE event can have up to 8 MiB. The length, duration and total memory of a stream are not limited. Set those limits where you read the source.
 - Signatures and encrypted reasoning from a client are untrusted. Your application decides which ones it issued.

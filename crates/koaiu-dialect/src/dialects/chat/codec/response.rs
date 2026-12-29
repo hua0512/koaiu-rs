@@ -13,7 +13,7 @@ use crate::{
         IrReasoningReplay, IrResponse, IrStopReason, IrTerminalError, IrUsage,
         joined_text::shift_range,
     },
-    tools::arguments::{INCOMPLETE, is_unfinished},
+    tools::arguments::{INCOMPLETE, argument_text, is_unfinished},
     translate::ResponseTranslator,
     usage::{self, Readings},
 };
@@ -203,11 +203,8 @@ pub(crate) fn decode_response(mut resp: Value, reply: &ResponseTranslator) -> Re
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let arguments = function
-                .get("arguments")
-                .and_then(Value::as_str)
-                .unwrap_or("{}")
-                .to_owned();
+            let arguments = argument_text(function.get("arguments"));
+            let arguments = arguments.unwrap_or_default().into_owned();
             let unfinished = reason.stops_early() && is_unfinished(&arguments);
             let arguments = if unfinished {
                 arguments

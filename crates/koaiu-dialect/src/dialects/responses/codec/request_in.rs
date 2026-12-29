@@ -13,11 +13,16 @@ use crate::{
         IrContentPart, IrCustomToolFormat, IrExtraControls, IrInputItem, IrOpenAiControls,
         IrOutputFormat, IrRequest, IrRole, IrSampling, IrSystemBlock, IrThinkingMode,
         IrThinkingRequest, IrTool, IrToolCallKind, IrToolChoice, IrToolKind, IrToolSelector,
-        IrWebSearch, TOOL_SEARCH_PROXY_NAME, tool_history::ToolHistory, value_nonempty as nonempty,
+        IrWebSearch, TOOL_SEARCH_PROXY_NAME,
+        tool_history::{ToolHistory, retransmissions},
+        value_nonempty as nonempty,
     },
 };
 
-use super::{input_in::decode_input_item, string_extra};
+use super::{
+    input_in::{decode_input_item, result_id},
+    string_extra,
+};
 pub(crate) fn decode_request(
     body: crate::translate::RequestInput<'_>,
     options: &crate::ir::RequestOptions,
@@ -152,6 +157,7 @@ pub(crate) fn decode_request(
         .into_iter()
         .collect();
 
+    let mut tool_history = ToolHistory::default();
     let items = match req.input {
         Input::Text(text) => vec![IrInputItem::Message {
             role: IrRole::User,
@@ -164,6 +170,10 @@ pub(crate) fn decode_request(
             source_path: "/input".to_owned(),
         }],
         Input::Items(items) => {
+            let results = items.iter().enumerate().filter_map(|(index, item)| {
+                Some((move || format!("/input/{index}"), result_id(item)?, item))
+            });
+            tool_history.retransmitted = retransmissions(results);
             let mut decoded = Vec::with_capacity(items.len());
             for (index, item) in items.into_iter().enumerate() {
                 let path = format!("/input/{index}");
@@ -279,7 +289,7 @@ pub(crate) fn decode_request(
         extra_controls,
         web_search,
         requested,
-        tool_history: ToolHistory::default(),
+        tool_history,
     })
 }
 
