@@ -73,6 +73,7 @@ pub(crate) fn encode_request(
     }
 
     let mut messages = encode_items_to_messages(ir.items, &mut system, history)?;
+    history.check_rest(messages.is_empty(), ir.source, Dialect::AnthropicMessages)?;
 
     for message in &mut messages {
         if let anthropic::Content::Blocks(blocks) = &mut message.content {

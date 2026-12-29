@@ -104,6 +104,11 @@ pub(crate) fn encode_request(
         options,
         history,
     )?;
+    history.check_rest(
+        contents.is_empty(),
+        ir.source,
+        Dialect::GeminiGenerateContent,
+    )?;
     if contents.is_empty() {
         return Err(DialectError::UnexpectedShape(
             "responses request has no input representable as gemini contents",

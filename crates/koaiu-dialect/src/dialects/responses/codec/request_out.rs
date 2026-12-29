@@ -359,6 +359,7 @@ pub(crate) fn encode_request(
             extra: Map::new(),
         }));
     }
+    history.check_rest(input_items.is_empty(), ir.source, Dialect::OpenAiResponses)?;
 
     let reasoning = ir.thinking.and_then(thinking_to_responses);
 

@@ -230,6 +230,11 @@ pub(crate) fn encode_request(
     }
 
     let messages = attach_tool_replies(messages, replies, history);
+    history.check_rest(
+        messages.is_empty(),
+        ir.source,
+        Dialect::OpenAiChatCompletions,
+    )?;
 
     let reasoning_effort = ir.thinking.as_ref().and_then(thinking_to_chat_effort);
 

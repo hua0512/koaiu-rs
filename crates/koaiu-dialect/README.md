@@ -123,6 +123,7 @@ assert_eq!(sent.repairs(), Some(&[Repair::MarkedCalls(1)][..]));
 - A call whose signature the upstream can check is left out only with `omit_unusable_signatures`. It never gets other arguments, because the signature would not fit them. Such a request is refused.
 - The reports contain counts and no names, IDs or contents. Each converted request has its own, so an attempt with another upstream starts again from the client's bytes.
 - `Some(&[])` means that nothing was left out or repaired.
+- If nothing of the conversation is left, the request is refused with `ConversionCode::UnresolvedHistory` and the path of the client's list, such as `/messages`.
 - After a repair or an omission, the last message can be one of the assistant. Check this if your upstream needs one of the user there.
 
 ### Models that the name does not describe

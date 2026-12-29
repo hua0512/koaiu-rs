@@ -15,7 +15,7 @@ use super::{
 };
 use crate::{
     Dialect,
-    diagnostics::{Omission, Repair},
+    diagnostics::{ConversionCode, ConversionDiagnostic, Omission, Repair},
     tools::arguments::{completed_object, is_unfinished},
 };
 
@@ -154,6 +154,26 @@ impl ToolHistory {
             }
         }
         Ok(())
+    }
+
+    /// Refuse a request if nothing of the conversation is left because of what
+    /// was left out. One that the client sent without any is not affected.
+    pub(crate) fn check_rest(
+        &self,
+        is_empty: bool,
+        from: Dialect,
+        to: Dialect,
+    ) -> crate::Result<()> {
+        if !is_empty || self.omissions().next().is_none() {
+            return Ok(());
+        }
+        let path = match from {
+            Dialect::OpenAiResponses => "/input",
+            Dialect::GeminiGenerateContent => "/contents",
+            _ => "/messages",
+        };
+        let code = ConversionCode::UnresolvedHistory;
+        Err(ConversionDiagnostic::rejected(from, to, path, code).into())
     }
 
     fn leave_out_unanswered(
