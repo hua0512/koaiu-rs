@@ -51,6 +51,139 @@ fn with(client: Dialect, controls: Value) -> Bytes {
     Bytes::from(body.to_string())
 }
 
+#[test]
+fn messages_prefers_the_official_search_over_a_same_named_function() {
+    use koaiu_dialect::tools::schema::deduplicate_anthropic_tools;
+    let hosted = json!({"type":"web_search_20250305","name":"web_search","max_uses":3});
+    let client = json!({"name":"web_search","input_schema":{"type":"object"}});
+    let choice = json!({"type":"tool","name":"web_search"});
+    for tools in [
+        json!([hosted, client]),
+        json!([client, hosted]),
+        json!([client]),
+    ] {
+        let both = tools.as_array().unwrap().len() == 2;
+        let body = with(MESSAGES, json!({"tools":tools,"tool_choice":choice}));
+        assert_eq!(
+            pair(MESSAGES, MESSAGES).request(&body).unwrap().into_body(),
+            body
+        );
+        let sent = pair(MESSAGES, RESPONSES).request(&body).unwrap();
+        let translated: Value = serde_json::from_slice(&sent.into_body()).unwrap();
+        let mut normalized: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(deduplicate_anthropic_tools(&mut normalized).unwrap(), both);
+        assert_eq!(normalized["tool_choice"], choice);
+        if both {
+            assert_eq!(normalized["tools"], json!([hosted]));
+            assert_eq!(translated["tool_choice"], json!({"type":"web_search"}));
+        } else {
+            assert_eq!(normalized["tools"], json!([client]));
+            assert_eq!(
+                translated["tool_choice"],
+                json!({"type":"function","name":"web_search"})
+            );
+        }
+    }
+    let mut conflicting =
+        json!({"tools":[hosted,{"type":"web_search_20250305","name":"web_search","max_uses":4}]});
+    assert!(deduplicate_anthropic_tools(&mut conflicting).is_err());
+}
+
+#[test]
+fn responses_search_and_client_function_keep_separate_identities_on_messages() {
+    use koaiu_dialect::web_search::WebSearchContract;
+    let hosted = json!({"type":"web_search"});
+    let client = json!({"type":"function","name":"web_search","parameters":{"type":"object"}});
+    let function = json!({"type":"function","name":"web_search"});
+    for tools in [json!([hosted, client]), json!([client, hosted])] {
+        for choice in [hosted.clone(), function.clone(), json!("auto")] {
+            let body = with(
+                RESPONSES,
+                json!({"tools":tools,"tool_choice":choice,"max_tool_calls":3,
+                "input":[{"type":"function_call","call_id":"c","name":"web_search","arguments":"{}"},
+                    {"type":"function_call_output","call_id":"c","output":"ok"}]}),
+            );
+            assert_eq!(
+                pair(RESPONSES, RESPONSES)
+                    .request(&body)
+                    .unwrap()
+                    .into_body(),
+                body
+            );
+            let (wire, reply) = pair(RESPONSES, MESSAGES)
+                .request(&body)
+                .unwrap()
+                .into_parts();
+            let out: Value = serde_json::from_slice(&wire).unwrap();
+            let declared = out["tools"].as_array().unwrap();
+            let alias = declared
+                .iter()
+                .find(|t| t.get("input_schema").is_some())
+                .unwrap()["name"]
+                .as_str()
+                .unwrap();
+            assert_ne!(alias, "web_search");
+            assert!(declared.iter().any(|t| t["type"] == "web_search_20250305"
+                && t["name"] == "web_search"
+                && t["max_uses"] == 3));
+            assert_eq!(out["messages"][0]["content"][0]["name"], alias);
+            if choice == "auto" {
+                assert_eq!(out["tool_choice"]["type"], "auto");
+            } else {
+                assert_eq!(
+                    out["tool_choice"]["name"],
+                    if choice == function {
+                        alias
+                    } else {
+                        "web_search"
+                    }
+                );
+            }
+            WebSearchContract::from_request(RESPONSES, &serde_json::from_slice(&body).unwrap())
+                .unwrap()
+                .unwrap()
+                .validate_final(MESSAGES, &out)
+                .unwrap();
+            let result = json!({"id":"msg_1","type":"message","model":"weather","role":"assistant",
+                "content":[{"type":"tool_use","id":"t","name":alias,"input":{}}],"stop_reason":"tool_use"});
+            let mut stream = pair(RESPONSES, MESSAGES)
+                .request(&body)
+                .unwrap()
+                .into_parts()
+                .1
+                .chunks();
+            let start = vec![
+                opening(MESSAGES).remove(0),
+                json!({"type":"content_block_start","index":0,"content_block":result["content"][0]}),
+            ];
+            let events = stream.push(frames(&[start, completion(MESSAGES)]).into());
+            let wire = std::str::from_utf8(&events.bytes).unwrap();
+            assert!(wire.contains(r#""name":"web_search""#));
+            assert!(!wire.contains(alias));
+            let bytes = reply.json(result.to_string().into()).unwrap();
+            let result: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(result["output"][0]["type"], "function_call");
+            assert_eq!(result["output"][0]["name"], "web_search");
+        }
+    }
+    let missing = with(RESPONSES, json!({"tools":[hosted],"tool_choice":function}));
+    assert!(pair(RESPONSES, MESSAGES).request(&missing).is_err());
+    let reserved = json!({"type":"function","name":"client_web_search"});
+    let conflict = with(RESPONSES, json!({"tools":[hosted,client,reserved]}));
+    assert!(pair(RESPONSES, MESSAGES).request(&conflict).is_err());
+    let history = with(
+        RESPONSES,
+        json!({"tools":[hosted,client],"input":[
+            {"type":"function_call","call_id":"old","name":"client_web_search","arguments":"{}"},
+            {"type":"function_call_output","call_id":"old","output":"old result"}
+        ]}),
+    );
+    assert!(matches!(
+        pair(RESPONSES, MESSAGES).request(&history),
+        Err(DialectError::ToolSchema(_))
+    ));
+}
+
 fn named() -> RequestOptions {
     RequestOptions::default().with_model("weather")
 }

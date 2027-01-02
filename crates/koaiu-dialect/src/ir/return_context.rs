@@ -95,7 +95,7 @@ pub(crate) enum RestoredResponsesTool {
 /// - `gemini_integer_schemas`: written when target is Gemini; coerced on
 ///   Gemini response/stream decode for every client dialect.
 /// - `responses_client_tools`: written when source is Responses (only for
-///   `Custom`, `ToolSearch`, and namespaced `Function`); restored on Responses
+///   `Custom`, `ToolSearch`, and renamed `Function`); restored on Responses
 ///   response/stream encode.
 #[derive(Clone)]
 pub(crate) struct ReturnContext {
@@ -510,6 +510,18 @@ impl ReturnContext {
         let envelope = serde_json::from_str(json).unwrap_or_default();
         self.unwrap_arguments(fallback_name, &envelope)
             .unwrap_or_default()
+    }
+
+    pub(crate) fn alias_responses_tool(&mut self, name: &str, alias: &str) -> Result<()> {
+        let original = self
+            .tools_mut()
+            .responses_client_tools
+            .remove(name)
+            .unwrap_or_else(|| RestoredResponsesTool::Function {
+                name: name.to_owned(),
+                namespace: None,
+            });
+        self.insert_responses_tool(alias.to_owned(), original)
     }
 
     pub(crate) fn insert_responses_tool(

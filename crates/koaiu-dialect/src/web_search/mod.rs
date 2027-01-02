@@ -1,6 +1,9 @@
 //! Search tool semantics and cross-format restrictions.
 
 mod request;
+
+// Messages selects by name alone. Keep the provider's name for hosted search.
+pub(crate) const CLIENT_SEARCH_ALIAS: &str = "client_web_search";
 pub(crate) use request::{
     call_limit, chat_options, chat_search_tool, is_client_tool, plain_google_search,
     portable_chat_search,

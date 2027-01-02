@@ -13,6 +13,7 @@ use crate::{
         tool_catalog::{LoweredToolKind, ResolvedToolChoice, ToolCatalog},
         tool_history::{ToolCalls, ToolHistory},
     },
+    web_search::CLIENT_SEARCH_ALIAS,
 };
 /// Anthropic's required `max_tokens` when the source request omits a cap.
 const DEFAULT_MAX_TOKENS: u32 = 8192;
@@ -27,6 +28,30 @@ pub(crate) fn encode_request(
     // Step 1: Lower full materialized catalog (populating `responses_client_tools`
     // for Responses sources and `anthropic_wrapped_tools` for root-union schemas).
     let catalog = ToolCatalog::lower(&ir, true, return_context)?;
+    // A Responses function and hosted search have different types, but Messages
+    // requires distinct names. Only the client tool gets a reversible alias.
+    let responses_search = ir.source == Dialect::OpenAiResponses && search.is_some();
+    let alias_search =
+        responses_search && catalog.tools.iter().any(|t| t.flat_name == "web_search");
+    if responses_search && matches!(&ir.tool_choice, Some(crate::ir::IrToolChoice::Specific(_))) {
+        catalog.resolve_choice(
+            ir.tool_choice.as_ref(),
+            ir.source,
+            Dialect::AnthropicMessages,
+        )?;
+    }
+    if alias_search {
+        if catalog
+            .tools
+            .iter()
+            .any(|t| t.flat_name == CLIENT_SEARCH_ALIAS)
+        {
+            return Err(DialectError::ToolSchema(
+                "client search alias conflicts with a declared tool",
+            ));
+        }
+        return_context.alias_responses_tool("web_search", CLIENT_SEARCH_ALIAS)?;
+    }
     let mut anthropic_tools = Vec::with_capacity(catalog.tools.len());
     for tool in &catalog.tools {
         match &tool.kind {
@@ -43,7 +68,12 @@ pub(crate) fn encode_request(
                 if let Some(control) = &tool.cache_control {
                     out.insert("cache_control".to_owned(), control.clone());
                 }
-                out.insert("name".to_owned(), Value::String(tool.flat_name.clone()));
+                let name = if alias_search && tool.flat_name == "web_search" {
+                    CLIENT_SEARCH_ALIAS.to_owned()
+                } else {
+                    tool.flat_name.clone()
+                };
+                out.insert("name".to_owned(), Value::String(name.clone()));
                 if let Some(description) = &tool.description {
                     out.insert("description".to_owned(), Value::String(description.clone()));
                 }
@@ -57,10 +87,10 @@ pub(crate) fn encode_request(
                 let (schema, wrapped) =
                     normalize_anthropic_input_schema(schema, options.permissive_tool_schema)?;
                 if wrapped {
-                    return_context.wrap_function(tool.flat_name.clone());
+                    return_context.wrap_function(name.clone());
                 }
                 out.insert("input_schema".to_owned(), schema);
-                anthropic_tools.push((Some(tool.flat_name.clone()), Value::Object(out)));
+                anthropic_tools.push((Some(name), Value::Object(out)));
             }
         }
     }
@@ -79,6 +109,16 @@ pub(crate) fn encode_request(
         if let anthropic::Content::Blocks(blocks) = &mut message.content {
             for block in blocks {
                 if let ContentBlock::Known(KnownBlock::ToolUse { name, input, .. }) = block {
+                    if alias_search {
+                        if name == CLIENT_SEARCH_ALIAS {
+                            return Err(DialectError::ToolSchema(
+                                "client search alias conflicts with a historical tool call",
+                            ));
+                        }
+                        if name == "web_search" {
+                            *name = CLIENT_SEARCH_ALIAS.to_owned();
+                        }
+                    }
                     return_context.wrap_arguments(name, input)?;
                 }
             }

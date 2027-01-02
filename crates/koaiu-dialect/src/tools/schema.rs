@@ -63,12 +63,13 @@ pub(crate) fn normalize_anthropic_native(schema: &mut Value) -> Result<bool> {
 }
 
 /// Keep the first of identical Anthropic tool declarations, preserving its
-/// name, position, cache controls and other options.
+/// name, position, cache controls and other options. A versioned Messages
+/// search owns `web_search` when a client also declares a function by that name.
 ///
 /// # Errors
 ///
 /// Returns [`DialectError::ToolSchema`] when declarations with the same name
-/// differ. Names alone cannot disambiguate their tool choice or history.
+/// differ within the same kind. Names alone cannot disambiguate their history.
 pub fn deduplicate_anthropic_tools(body: &mut Value) -> Result<bool> {
     let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) else {
         return Ok(false);
@@ -76,6 +77,12 @@ pub fn deduplicate_anthropic_tools(body: &mut Value) -> Result<bool> {
     if tools.len() < 2 {
         return Ok(false);
     }
+    let hosted_search = tools.iter().any(|tool| {
+        tool["name"] == "web_search"
+            && tool["type"]
+                .as_str()
+                .is_some_and(|kind| kind.starts_with("web_search_"))
+    });
     let mut names = HashMap::with_capacity(tools.len());
     let mut keep = Vec::with_capacity(tools.len());
     for tool in tools.iter() {
@@ -83,10 +90,14 @@ pub fn deduplicate_anthropic_tools(body: &mut Value) -> Result<bool> {
             keep.push(true);
             continue;
         };
-        match names.entry(name) {
+        let shadowed = hosted_search
+            && name == "web_search"
+            && (tool.get("type").is_none() || tool["type"] == "custom")
+            && tool["input_schema"].is_object();
+        match names.entry((name, shadowed)) {
             std::collections::hash_map::Entry::Vacant(entry) => {
                 entry.insert(tool);
-                keep.push(true);
+                keep.push(!shadowed);
             }
             std::collections::hash_map::Entry::Occupied(entry) => {
                 if *entry.get() != tool {

@@ -513,6 +513,12 @@ impl WebSearchContract {
                 _ if semantic["type"] == "web_search" => {
                     json!({"type":"tool","name":"web_search"})
                 }
+                _ if self.native_dialect == Dialect::OpenAiResponses
+                    && semantic["type"] == "function"
+                    && semantic["name"] == "web_search" =>
+                {
+                    json!({"type":"tool","name":super::CLIENT_SEARCH_ALIAS})
+                }
                 _ => json!({"type":"tool","name":semantic["name"]}),
             }
         } else {
